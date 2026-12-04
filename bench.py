@@ -1,35 +1,48 @@
-"""One benchmark step, or a long confirmation run, for one serving method.
+"""Maximum throughput of vLLM's image prefix cache, per serving method.
 
-Methods (how a frame's 5 prompts reach the GPU):
-  M1   independent calls: 5 prompt services, each polling its own queue  (online server)
-  M2   5 calls sent at the same moment                                   (online server)
-  M2b  prime then fan out: 1 call, the other 4 once its first token arrives (online server)
-  M3   1 combined call, all answers as JSON                              (online server)
-  M4   in-process micro-batch worker: frames collected for --window s,
-       prompt 1 for each frame first, the other 4 after its prefill     (offline engine)
+No cameras and no latency budget: a job is one image with its 5 questions (100K images = 500K
+image-question pairs). A run submits N images that no earlier run of the process used, as fast as
+vLLM accepts them, keeping --concurrency requests in flight, and measures pairs/s and how often
+an image's prefill was reused from the prefix cache. Only the shared system prompt stays cached
+from before the run, so image prefills are the cached content that is kept or evicted.
 
-Cameras: --rate frames/s spread over (rate x period) simulated cameras, each sending its next
-frame every --period s. Frames come from data/manifest.csv: cameras in a fixed shuffled order (so
-sources mix), each camera's frames in time order.
+Methods (how a job's 5 questions reach vLLM):
+  M1   5 independent pair requests; the order of all pairs is set by --order   (online server)
+  M2   a job's 5 requests sent at the same moment                              (online server)
+  M2b  question 1, then the other 4 once its first token arrives               (online server)
+  M3   1 combined request, all 5 answers as JSON                               (online server)
+  M4   in-process engine, jobs in image order: question 1 first, the other 4
+       after its prefill (an organised schedule)                               (offline engine)
 
-  python bench.py step    --method M2b --rate 16           (online methods need: python serve.py)
-  python bench.py step    --method M4  --rate 16
-  python bench.py confirm --method M2b --rate 16           (all frames, resumable, saves answers)
-Results are appended to results/results.jsonl. sweep.py drives steps to find each method's limit.
+Pair order (M1 only; M2-M4 always keep an image's questions together):
+  grouped        img1 q1..q5, img2 q1..q5, ...
+  interleave:D   q1 for D images, then q2 for the same D images, ...: an image is needed again
+                 after about D other pairs
+  shuffled       all pairs in random order (no planned reuse)
+
+Requests carry the image inline as base64 JPEG (never a file path). Base64 payloads (online) and
+decoded images (M4) are prepared before the clock starts, within --decode-gb.
+
+  python bench.py run  --method M1 --order interleave:512 --images 5000   (online: python serve.py first)
+  python bench.py run  --method M4 --images 5000
+  python bench.py full --method M2b             (all images, resumable, answers saved)
+Results are appended to results/results.jsonl; sweep.py runs every method and order.
 """
-import argparse, asyncio, base64, csv, json, math, os, random, re, resource, threading, time, urllib.request
+import argparse, asyncio, base64, csv, json, os, random, re, resource, threading, time, urllib.request
 import config as C
 from engine import WANT, warmup_image
 
 ONLINE = ("M1", "M2", "M2b", "M3")
 METHODS = ONLINE + ("M4",)
 RESULTS = "results"
+N_Q = len(C.PROMPTS)
+DEFAULT_ORDERS = ["grouped", "interleave:64", "interleave:512", "interleave:2048", "shuffled"]
 
 
-# ---------------- frames and arrival schedule ----------------
+# ---------------- images and pair order ----------------
 def read_manifest(path="data/manifest.csv"):
-    """Rows grouped by camera, in time order within a camera. Cameras come in a fixed shuffled order,
-    so the frames a sweep uses mix all sources instead of exhausting the alphabetically first one."""
+    """Images in a fixed order that mixes all sources (cameras shuffled with a fixed seed, frames in
+    time order within one), so the images a run uses are not all from one dataset."""
     with open(path) as f:
         rows = list(csv.DictReader(f))
     assert rows, f"{path} is empty; run prepare_data.py"
@@ -41,7 +54,7 @@ def read_manifest(path="data/manifest.csv"):
 
 
 class FramePool:
-    """Hands out frames in camera/time order; each step gets frames not used before (until it wraps)."""
+    """Hands out images in manifest order; each run gets images not used before (until it wraps)."""
     def __init__(self, rows):
         self.rows, self.i, self.wrapped = rows, 0, False
 
@@ -51,29 +64,33 @@ class FramePool:
             if self.i >= len(self.rows):
                 self.i = 0
                 if not self.wrapped:
-                    print("note: frame pool wrapped; later steps reuse frames")
+                    print("note: image pool wrapped; later runs reuse images (cache hits across runs)")
                 self.wrapped = True
             out.append(self.rows[self.i]); self.i += 1
         return out
 
 
-def make_schedule(rows, rate, period, seed=0):
-    """Spread rows over round(rate*period) cameras; each camera sends its frames in order,
-    one every cams/rate seconds, cameras staggered. Returns [(t_offset_s, row)], cameras."""
-    cams = max(1, round(rate * period))
-    interval = cams / rate
-    per = math.ceil(len(rows) / cams)
-    rng = random.Random(seed)
-    sched = []
-    for c in range(cams):
-        off = c * interval / cams
-        for k, row in enumerate(rows[c * per:(c + 1) * per]):
-            sched.append((off + k * interval + rng.uniform(0, 0.05 * interval), row))
-    sched.sort(key=lambda x: x[0])
-    return sched, cams
+def check_order(order):
+    if order in ("grouped", "shuffled") or re.fullmatch(r"interleave:[1-9]\d*", order):
+        return order
+    raise argparse.ArgumentTypeError(f"order must be grouped, shuffled or interleave:D, not {order!r}")
 
 
-# ---------------- per-frame tracking ----------------
+def pair_order(n_images, order, seed=0):
+    """[(image index, question index)] in submission order (M1)."""
+    if order == "shuffled":
+        pairs = [(i, q) for i in range(n_images) for q in range(N_Q)]
+        random.Random(seed).shuffle(pairs)
+        return pairs
+    d = 1 if order == "grouped" else int(order.split(":")[1])
+    out = []
+    for b in range(0, n_images, d):
+        block = range(b, min(b + d, n_images))
+        out += [(i, q) for q in range(N_Q) for i in block]
+    return out
+
+
+# ---------------- per-job tracking ----------------
 def parse_json(text):
     m = re.search(r"\{.*\}", text or "", re.S)
     try:
@@ -83,54 +100,46 @@ def parse_json(text):
 
 
 class Tracker:
-    """Counts the answers of each frame; a frame's latency ends when its last answer arrives."""
-    def __init__(self, n_parts, abort_after, sink=None, is_json=False, progress_every=60):
-        self.n_parts, self.abort_after, self.sink, self.is_json = n_parts, abort_after, sink, is_json
-        self.frames, self.next_id = {}, 0          # insertion order = arrival order
-        self.lat, self.out_tok, self.errors, self.json_bad = [], 0, 0, 0
-        self.aborted = False
-        self.progress_every, self.last_report, self.window_lat = progress_every, time.perf_counter(), []
+    """Counts each job's answers. Job latency (first request sent -> last answer) is recorded for
+    information only; throughput is the result."""
+    def __init__(self, n_parts, sink=None, is_json=False, progress_every=60):
+        self.n_parts, self.sink, self.is_json = n_parts, sink, is_json
+        self.jobs, self.lat = {}, []
+        self.ok_pairs, self.out_tok, self.errors, self.json_bad = 0, 0, 0, 0
+        self.progress_every, self.last_report, self.window_pairs = progress_every, time.perf_counter(), 0
 
-    def add(self, row, arrival):
-        fid = self.next_id; self.next_id += 1
-        self.frames[fid] = {"row": row, "t": arrival, "left": self.n_parts, "ans": [None] * self.n_parts}
-        return fid
+    def start(self, key, row):
+        if key not in self.jobs:
+            self.jobs[key] = {"row": row, "t": time.perf_counter(), "left": self.n_parts,
+                              "ans": [None] * self.n_parts}
 
-    def part(self, fid, i, text, toks, err=False):
-        f = self.frames.get(fid)
+    def part(self, key, i, text, toks, err=False):
+        f = self.jobs.get(key)
         if f is None:
             return
         f["ans"][i] = text
         self.out_tok += toks
         self.errors += bool(err)
+        if not err:  # M3 answers all 5 questions in one request
+            n = N_Q if self.n_parts == 1 else 1
+            self.ok_pairs += n; self.window_pairs += n
         f["left"] -= 1
         if f["left"] == 0:
-            lat = time.perf_counter() - f["t"]
-            self.lat.append(lat); self.window_lat.append(lat)
-            del self.frames[fid]
+            self.lat.append(time.perf_counter() - f["t"])
+            del self.jobs[key]
             if self.is_json and parse_json(text) is None:
                 self.json_bad += 1
             if self.sink:
-                self.sink(f["row"], f["ans"], lat)
+                self.sink(f["row"], f["ans"], self.lat[-1])
         self.progress()
-
-    def check_abort(self):
-        if self.frames and not self.aborted:
-            oldest = next(iter(self.frames.values()))["t"]
-            if time.perf_counter() - oldest > self.abort_after:
-                self.aborted = True
-                print(f"  abort: a frame waited > {self.abort_after:.0f}s, load is above capacity")
-        return self.aborted
 
     def progress(self, force=False):
         now = time.perf_counter()
         if force or now - self.last_report >= self.progress_every:
-            w = sorted(self.window_lat)
-            p95 = w[int(0.95 * (len(w) - 1))] if w else float("nan")
-            fps = len(w) / max(now - self.last_report, 1e-9)
-            print(f"  [{time.strftime('%H:%M:%S')}] frames done {len(self.lat):,} | {fps:.2f} frames/s | "
-                  f"p95 {p95:.2f}s | in flight {len(self.frames)} | errors {self.errors}", flush=True)
-            self.last_report, self.window_lat = now, []
+            rate = self.window_pairs / max(now - self.last_report, 1e-9)
+            print(f"  [{time.strftime('%H:%M:%S')}] images done {len(self.lat):,} | {rate:.1f} pairs/s | "
+                  f"jobs in flight {len(self.jobs)} | errors {self.errors}", flush=True)
+            self.last_report, self.window_pairs = now, 0
 
 
 def pct(xs, p):
@@ -249,80 +258,71 @@ def wait_server_idle(url, timeout=300):
     print(f"warning: server still busy after {timeout}s; next step may be affected")
 
 
-async def run_online(a, method, sched, tracker, model, pre):
+async def run_online(a, method, rows, pre, tracker, model, pairs=None):
+    """Saturation: submit as fast as --concurrency request slots free up."""
     client = make_client(900)
+    sem = asyncio.Semaphore(a.concurrency)
     tasks = set()
 
     def spawn(coro):
         t = asyncio.create_task(coro); tasks.add(t); t.add_done_callback(tasks.discard)
 
-    async def part(fid, i, img, q, mt, on_first=None):
+    async def image(i, parts):
+        """The prepared payload; a late one is prepared off the event loop. None if unreadable."""
+        try:
+            return pre.get(i) if pre.ready(i) else await asyncio.to_thread(pre.get, i)
+        except Exception as e:
+            print(f"  image error: {rows[i]['path']}: {e!r}"[:200])
+            tracker.start(i, rows[i])
+            for qi in parts:
+                tracker.part(i, qi, None, 0, err=True)
+
+    async def request(i, qi, img, on_first):
+        q, mt = (C.COMBINED_PROMPT, C.MAX_TOKENS_COMBINED) if method == "M3" else (C.PROMPTS[qi], C.MAX_TOKENS_SEPARATE)
         try:
             text, toks = await call(client, a.url, model, img, q, mt, on_first)
-            tracker.part(fid, i, text, toks)
+            tracker.part(i, qi, text, toks)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             print("  request error:", repr(e)[:200])
-            tracker.part(fid, i, None, 0, err=True)
+            tracker.part(i, qi, None, 0, err=True)
             if on_first:
                 on_first()
+        finally:
+            sem.release()
 
-    async def frame(fid, img):
-        if method == "M3":
-            await part(fid, 0, img, C.COMBINED_PROMPT, C.MAX_TOKENS_COMBINED)
-        elif method == "M2":
-            await asyncio.gather(*(part(fid, i, img, q, C.MAX_TOKENS_SEPARATE) for i, q in enumerate(C.PROMPTS)))
-        elif method == "M2b":
-            primed = asyncio.Event()
-            first = asyncio.create_task(part(fid, 0, img, C.PROMPTS[0], C.MAX_TOKENS_SEPARATE, primed.set))
-            await primed.wait()
-            await asyncio.gather(first, *(part(fid, i, img, q, C.MAX_TOKENS_SEPARATE)
-                                          for i, q in enumerate(C.PROMPTS) if i > 0))
+    async def submit(i, qi, img, on_first=None):
+        await sem.acquire()
+        tracker.start(i, rows[i])
+        spawn(request(i, qi, img, on_first))
 
-    async def service(i, queue, rng):
-        """M1: one independent prompt service; polls its queue every --poll s with its own phase."""
-        await asyncio.sleep(rng.uniform(0, a.poll))
-        while True:
-            while not queue.empty():
-                fid, img = queue.get_nowait()
-                spawn(part(fid, i, img, C.PROMPTS[i], C.MAX_TOKENS_SEPARATE))
-            await asyncio.sleep(a.poll)
-
-    queues = []
-    if method == "M1":
-        rng = random.Random(7)
-        queues = [asyncio.Queue() for _ in C.PROMPTS]
-        for i, q in enumerate(queues):
-            spawn(service(i, q, rng))
+    async def fan_out(i, img, primed):
+        await primed.wait()
+        for qi in range(1, N_Q):
+            await submit(i, qi, img)
 
     start = time.perf_counter()
-    for si, (t_arr, row) in enumerate(sched):
-        delay = start + t_arr - time.perf_counter()
-        if delay > 0:
-            await asyncio.sleep(delay)
-        if tracker.check_abort():
-            break
-        fid = tracker.add(row, start + t_arr)
-        try:  # a late frame is prepared off the event loop, so in-flight requests are not stalled
-            img = pre.get(si) if pre.ready(si) else await asyncio.to_thread(pre.get, si)
-        except Exception as e:
-            print(f"  frame error: {row['path']}: {e!r}"[:200])
-            for i in range(tracker.n_parts):
-                tracker.part(fid, i, None, 0, err=True)
-            continue
-        if method == "M1":
-            for q in queues:
-                q.put_nowait((fid, img))
-        else:
-            spawn(frame(fid, img))
-    while tracker.frames and not tracker.check_abort():
-        await asyncio.sleep(0.2)
+    if method == "M1":
+        for i, qi in pairs:
+            img = await image(i, [qi])
+            if img is not None:
+                await submit(i, qi, img)
+    else:
+        for i in range(len(rows)):
+            img = await image(i, range(tracker.n_parts))
+            if img is None:
+                continue
+            if method == "M2b":
+                primed = asyncio.Event()
+                await submit(i, 0, img, primed.set)
+                spawn(fan_out(i, img, primed))
+            else:  # M2: 5 requests at once; M3: 1 combined request
+                for qi in range(tracker.n_parts):
+                    await submit(i, qi, img)
+    while tasks:
+        await asyncio.wait(list(tasks))
     wall = time.perf_counter() - start
-    pending = list(tasks)
-    for t in pending:
-        t.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
     await client.aclose()
     return wall
 
@@ -333,53 +333,62 @@ async def online_warmup(a, model):
     await client.aclose()
 
 
-# ---------------- decoding before the clock starts ----------------
+# ---------------- preparing images before the clock starts ----------------
 class Predecoder:
-    """Prepares a step's frames in arrival order on background threads before the timed run:
-    decoded images for M4, base64 request payloads for the online methods.
-    All frames are decoded up front if they fit in --decode-gb; otherwise the buffer is filled to
-    the budget before the start and the threads keep decoding ahead while the step runs.
-    A frame not decoded in time is decoded on the spot and counted as a late decode."""
-    def __init__(self, paths, load, budget_gb, workers=8, size=lambda img: img.width * img.height * 4):  # Pillow keeps RGB as 4 bytes/pixel
+    """Prepares a run's images on background threads before the timed run: decoded images (M4) or
+    base64 request payloads (online). Images are prepared in first-use order and kept until their
+    last use (`uses` per image). Everything is prepared up front if it fits in --decode-gb;
+    otherwise the buffer is filled to the budget and the threads keep working ahead during the run.
+    An image not ready in time is prepared on the spot and counted as late."""
+    def __init__(self, paths, load, budget_gb, order=None, uses=1, workers=8,
+                 size=lambda img: img.width * img.height * 4):  # Pillow keeps RGB as 4 bytes/pixel
         self.paths, self.load, self.budget, self.size = paths, load, budget_gb * 1e9, size
-        self.imgs, self.used, self.next, self.late, self.peak = {}, 0, 0, 0, 0
-        self.taken, self.stop, self.failed = set(), False, 0
+        self.order = order if order is not None else list(range(len(paths)))
+        self.left = {i: uses for i in self.order}
+        self.imgs, self.used, self.next, self.late, self.peak, self.failed = {}, 0, 0, 0, 0, 0
+        self.stop = False
         self.cv = threading.Condition()
         self.threads = [threading.Thread(target=self._work, daemon=True) for _ in range(min(workers, os.cpu_count() or 1))]
         for t in self.threads:
             t.start()
 
+    def _store(self, i, img):  # caller holds the lock
+        if i not in self.imgs and self.left[i] > 0:
+            size = self.size(img)
+            self.imgs[i] = (img, size); self.used += size
+            self.peak = max(self.peak, self.used)
+            self.cv.notify_all()
+
     def _work(self):
         while True:
             with self.cv:
-                while not self.stop and self.next < len(self.paths) and self.used >= self.budget:
+                while not self.stop and self.next < len(self.order) and self.used >= self.budget:
                     self.cv.wait()
-                if self.stop or self.next >= len(self.paths):
+                if self.stop or self.next >= len(self.order):
                     return
-                i = self.next; self.next += 1
+                i = self.order[self.next]; self.next += 1
             try:
                 img = self.load(self.paths[i])
-            except Exception as e:  # the run loop retries it; a second failure counts as a frame error
-                print(f"  decode failed: {self.paths[i]}: {e!r}"[:200])
+            except Exception as e:  # the run retries it; a second failure counts as an error
+                print(f"  prepare failed: {self.paths[i]}: {e!r}"[:200])
                 with self.cv:
                     self.failed += 1; self.cv.notify_all()
                 continue
-            size = self.size(img)
             with self.cv:
-                if i in self.taken:  # already decoded on the spot by the run loop
-                    continue
-                self.imgs[i] = (img, size); self.used += size
-                self.peak = max(self.peak, self.used)
-                self.cv.notify_all()
+                self._store(i, img)
 
     def wait_ready(self):
         t0 = time.perf_counter()
         with self.cv:
-            while len(self.imgs) + self.failed < len(self.paths) and self.used < self.budget:
+            while self.next < len(self.order) or len(self.imgs) + self.failed < len(self.order):
+                if self.used >= self.budget:
+                    break
+                if self.next >= len(self.order) and all(not t.is_alive() for t in self.threads):
+                    break
                 self.cv.wait(1)
             n, gb = len(self.imgs), self.used / 1e9
-        note = "" if n == len(self.paths) else f"; the rest is prepared during the run (budget --decode-gb)"
-        print(f"  prepared {n:,} of {len(self.paths):,} frames ({gb:.1f} GB) in "
+        note = "" if n == len(self.order) else "; the rest is prepared during the run (budget --decode-gb)"
+        print(f"  prepared {n:,} of {len(self.order):,} images ({gb:.1f} GB) in "
               f"{time.perf_counter() - t0:.1f}s before the start{note}", flush=True)
         return n
 
@@ -387,16 +396,27 @@ class Predecoder:
         with self.cv:
             return i in self.imgs
 
+    def _take(self, i):  # caller holds the lock; i is in imgs
+        img, size = self.imgs[i]
+        self.left[i] -= 1
+        if self.left[i] <= 0:
+            del self.imgs[i]; self.used -= size
+            self.cv.notify_all()
+        return img
+
     def get(self, i):
         with self.cv:
-            self.taken.add(i)
             if i in self.imgs:
-                img, size = self.imgs.pop(i)
-                self.used -= size
-                self.cv.notify_all()
-                return img
+                return self._take(i)
             self.late += 1
-        return self.load(self.paths[i])
+        img = self.load(self.paths[i])
+        with self.cv:
+            self._store(i, img)  # kept if it has later uses
+            return self._take(i) if i in self.imgs else img
+
+    def stats(self, n_ready):
+        return {"prepared_before_start": n_ready, "late_prepared": self.late,
+                "prepare_buffer_peak_gb": round(self.peak / 1e9, 1)}
 
     def close(self):
         with self.cv:
@@ -407,7 +427,7 @@ class Predecoder:
             t.join()
 
 
-# ---------------- M4: in-process micro-batch worker ----------------
+# ---------------- M4: in-process engine, organised schedule ----------------
 class M4Worker:
     def __init__(self, model, overrides):
         from vllm import SamplingParams
@@ -421,145 +441,135 @@ class M4Worker:
                            "multi_modal_data": {"image": self.load(warmup_image())}},
                           SamplingParams(temperature=0, max_tokens=8), use_tqdm=False)
         self.rid = 0
-        self.decode_stats = {}
+        self.prep_stats = {}
 
     def metrics(self):
         from engine import engine_metrics
         return engine_metrics(self.llm)
 
-    def run(self, a, sched, tracker):
+    def run(self, a, rows, tracker):
+        """Jobs in image order; keeps --concurrency requests in the engine (counting fan-outs still
+        to come). Question 1 first; questions 2-5 once question 1 has its first output (its
+        prefill, and so the image, is in the prefix cache by then)."""
         live, primed = set(), {}
-        pre = Predecoder([row["path"] for _, row in sched], self.load, a.decode_gb)
-        n_pre = pre.wait_ready()
+        pre = Predecoder([r["path"] for r in rows], self.load, a.decode_gb)
+        n_ready = pre.wait_ready()
 
-        def add(fid, qi, img):
-            rid = f"{fid}:{qi}:{self.rid}"; self.rid += 1
+        def add(i, qi, img):
+            rid = f"{i}:{qi}:{self.rid}"; self.rid += 1
             self.eng.add_request(rid, {"prompt": self.tmpl[C.PROMPTS[qi]], "multi_modal_data": {"image": img}}, self.sp)
             live.add(rid)
 
-        buf, buf_t, i = [], None, 0
+        nxt = 0
         start = time.perf_counter()
-        while True:
-            now = time.perf_counter() - start
-            while i < len(sched) and sched[i][0] <= now:
-                buf.append((tracker.add(sched[i][1], start + sched[i][0]), i))
-                buf_t = now if buf_t is None else buf_t
-                i += 1
-            if buf and (now - buf_t >= a.window or len(buf) >= a.max_batch or i == len(sched)):
-                for fid, si in buf:  # flush the collection window
+        try:
+            while True:
+                while nxt < len(rows) and len(live) + (N_Q - 1) * len(primed) < a.concurrency:
+                    i = nxt; nxt += 1
+                    tracker.start(i, rows[i])
                     try:
-                        img = pre.get(si)
+                        img = pre.get(i)
                     except Exception as e:
-                        print(f"  frame error: {e!r}"[:200])
-                        for qi in range(len(C.PROMPTS)):
-                            tracker.part(fid, qi, None, 0, err=True)
+                        print(f"  image error: {rows[i]['path']}: {e!r}"[:200])
+                        for qi in range(N_Q):
+                            tracker.part(i, qi, None, 0, err=True)
                         continue
                     if a.no_prime:
-                        for qi in range(len(C.PROMPTS)):
-                            add(fid, qi, img)
+                        for qi in range(N_Q):
+                            add(i, qi, img)
                     else:
-                        add(fid, 0, img); primed[fid] = img
-                buf, buf_t = [], None
-            if tracker.check_abort():
-                break
-            if i == len(sched) and not buf and not tracker.frames:
-                break
-            if self.eng.has_unfinished_requests():
+                        add(i, 0, img); primed[i] = img
+                if not self.eng.has_unfinished_requests():
+                    if nxt >= len(rows):
+                        break
+                    continue
                 for out in self.eng.step():
                     m = re.match(r"^(\d+):(\d+)", out.request_id)
                     if not m:
                         continue
-                    fid, qi = int(m.group(1)), int(m.group(2))
-                    if qi == 0 and fid in primed:  # first token out -> prefix cached -> fan out
-                        img = primed.pop(fid)
-                        for q2 in range(1, len(C.PROMPTS)):
-                            add(fid, q2, img)
+                    i, qi = int(m.group(1)), int(m.group(2))
+                    if qi == 0 and i in primed:  # first output -> prefill done -> fan out
+                        img = primed.pop(i)
+                        for q2 in range(1, N_Q):
+                            add(i, q2, img)
                     if out.finished:
                         live.discard(out.request_id)
-                        tracker.part(fid, qi, out.outputs[0].text, len(out.outputs[0].token_ids))
-            else:
-                nxt = sched[i][0] - now if i < len(sched) else 0.01
-                time.sleep(min(max(nxt, 0), 0.005))
-        wall = time.perf_counter() - start
-        pre.close()
-        self.decode_stats = {"predecoded_frames": n_pre, "late_decodes": pre.late,
-                             "decode_buffer_peak_gb": round(pre.peak / 1e9, 1)}
+                        tracker.part(i, qi, out.outputs[0].text, len(out.outputs[0].token_ids))
+            wall = time.perf_counter() - start
+        finally:
+            pre.close()
+            if live:  # interrupted: clear the engine
+                self.eng.abort_request(list(live))
+                while self.eng.has_unfinished_requests():
+                    self.eng.step()
+        self.prep_stats = pre.stats(n_ready)
         if pre.late:
-            print(f"  note: {pre.late:,} frames were prepared inside the timed loop (raise --decode-gb)")
-        if live:  # aborted: clear the engine before the next step
-            self.eng.abort_request(list(live))
-            while self.eng.has_unfinished_requests():
-                self.eng.step()
+            print(f"  note: {pre.late:,} images were decoded inside the timed run (raise --decode-gb)")
         return wall
 
 
-# ---------------- one step ----------------
+# ---------------- one run ----------------
 def save(rec):
     os.makedirs(RESULTS, exist_ok=True)
     with open(f"{RESULTS}/results.jsonl", "a") as f:
         f.write(json.dumps(rec) + "\n")
 
 
-def step_record(a, method, rate, cams, n_sched, tracker, wall, before, after):
-    d = {k: after.get(k, 0) - before.get(k, 0) for k in WANT}
-    done = len(tracker.lat)
-    p95 = pct(tracker.lat, 0.95)
-    rec = {"kind": "step", "tag": a.tag, "method": method, "variant": a.variant, "overrides": a.overrides,
-           "rate": round(rate, 3), "cameras": cams, "period_s": a.period, "frames_sent": n_sched,
-           "frames_done": done, "wall_s": round(wall, 1),
-           "frames_per_s": round(done / wall, 2) if wall else 0,
-           "pairs_per_s": round(done * len(C.PROMPTS) / wall, 2) if wall else 0,
-           "p50_s": round(pct(tracker.lat, 0.5), 2) if done else None,
-           "p95_s": round(p95, 2) if done else None,
-           "p99_s": round(pct(tracker.lat, 0.99), 2) if done else None,
-           "slo_s": a.slo, "aborted": tracker.aborted, "errors": tracker.errors,
-           "meets_slo": bool(done and not tracker.aborted and not tracker.errors and done == n_sched and p95 <= a.slo),
-           "out_tokens_per_frame": round(tracker.out_tok / done, 1) if done else None}
-    q, h = d["vllm:prefix_cache_queries"], d["vllm:prefix_cache_hits"]
-    if q:
-        rec.update({"prefix_cache_hit_rate": round(h / q, 3),
-                    "prefill_tokens_per_frame": round((q - h) / max(done, 1)),
-                    "prompt_tokens_per_frame": round(q / max(done, 1))})
-    if method == "M3":
-        rec["json_failures"] = tracker.json_bad
-    return rec
-
-
-def run_step(a, method, rows, rate, worker=None, sink=None, abort_after=None):
-    sched, cams = make_schedule(rows, rate, a.period)
-    n_parts = 1 if method == "M3" else len(C.PROMPTS)
-    tracker = Tracker(n_parts, abort_after or a.abort_factor * a.slo, sink, method == "M3", a.progress)
+def run_once(a, method, rows, worker=None, sink=None):
+    n_parts = 1 if method == "M3" else N_Q
+    order = a.order if method == "M1" else "grouped"
+    tracker = Tracker(n_parts, sink, method == "M3", a.progress)
     model = C.model_path(a.variant)
-    print(f"{method} @ {rate:.2f} frames/s ({cams} cameras, {len(sched)} frames)", flush=True)
+    print(f"{method} order={order}: {len(rows):,} images ({len(rows) * N_Q:,} pairs), "
+          f"concurrency {a.concurrency}", flush=True)
     if method in ONLINE:
         wait_server_idle(a.url)
         asyncio.run(online_warmup(a, model))
-        pre = Predecoder([row["path"] for _, row in sched], image_payload, a.decode_gb, size=len)
+        pairs = pair_order(len(rows), order, a.seed) if method == "M1" else None
+        first_use = list(dict.fromkeys(i for i, _ in pairs)) if pairs else None
+        pre = Predecoder([r["path"] for r in rows], image_payload, a.decode_gb,
+                         order=first_use, uses=N_Q if pairs else 1, size=len)
         try:
-            n_pre = pre.wait_ready()
+            n_ready = pre.wait_ready()
             before = server_metrics(a.url)
-            wall = asyncio.run(run_online(a, method, sched, tracker, model, pre))
+            wall = asyncio.run(run_online(a, method, rows, pre, tracker, model, pairs))
             after = server_metrics(a.url)
         finally:
             pre.close()
-        prep = {"predecoded_frames": n_pre, "late_decodes": pre.late,
-                "decode_buffer_peak_gb": round(pre.peak / 1e9, 1)}
+        prep = pre.stats(n_ready)
     else:
         before = worker.metrics()
-        wall = worker.run(a, sched, tracker)
+        wall = worker.run(a, rows, tracker)
         after = worker.metrics()
+        prep = worker.prep_stats
     tracker.progress(force=True)
-    rec = step_record(a, method, rate, cams, len(sched), tracker, wall, before, after)
-    rec.update(prep if method in ONLINE else worker.decode_stats)
+    d = {k: after.get(k, 0) - before.get(k, 0) for k in WANT}
+    done = len(tracker.lat)
+    rec = {"kind": "run", "tag": a.tag, "method": method, "order": order, "variant": a.variant,
+           "overrides": a.overrides, "concurrency": a.concurrency, "images": len(rows), "images_done": done,
+           "wall_s": round(wall, 1),
+           "pairs_per_s": round(tracker.ok_pairs / wall, 2) if wall else 0,
+           "images_per_s": round(tracker.ok_pairs / N_Q / wall, 2) if wall else 0,
+           "errors": tracker.errors,
+           "out_tokens_per_image": round(tracker.out_tok / max(done, 1), 1),
+           "job_latency_p50_s": round(pct(tracker.lat, 0.5), 2) if done else None,
+           "job_latency_p95_s": round(pct(tracker.lat, 0.95), 2) if done else None, **prep}
+    q, h = d["vllm:prefix_cache_queries"], d["vllm:prefix_cache_hits"]
+    if q:
+        rec.update({"prefix_cache_hit_rate": round(h / q, 3),
+                    "prefill_tokens_per_image": round((q - h) / max(len(rows), 1)),
+                    "prompt_tokens_per_image": round(q / max(len(rows), 1))})
+    if method == "M3":
+        rec["json_failures"] = tracker.json_bad
     save(rec)
     print(json.dumps(rec), flush=True)
     return rec
 
 
-# ---------------- confirmation run: all frames, resumable ----------------
-def confirm(a):
-    rows = read_manifest()[: a.frames or None]
-    out_dir = f"{RESULTS}/confirm-{a.method}-{a.variant}"
+# ---------------- full run: all images, resumable ----------------
+def full(a):
+    rows = read_manifest()[: a.images or None]
+    out_dir = f"{RESULTS}/full-{a.method}-{a.order if a.method == 'M1' else 'grouped'}-{a.variant}"
     os.makedirs(out_dir, exist_ok=True)
     ans_path = f"{out_dir}/answers.jsonl"
     done = set()
@@ -567,35 +577,30 @@ def confirm(a):
         with open(ans_path) as f:
             done = {json.loads(l)["path"] for l in f if l.strip()}
     todo = [r for r in rows if r["path"] not in done]
-    print(f"confirm: {len(done):,} frames already done, {len(todo):,} to go")
+    print(f"full run: {len(done):,} images already done, {len(todo):,} to go")
     if not todo:
         return
-    fh = open(ans_path, "a")
-
-    def sink(row, answers, lat):
-        fh.write(json.dumps({"path": row["path"], "camera": row["camera"], "source": row["source"],
-                             "latency_s": round(lat, 2), "answers": answers}) + "\n")
-        fh.flush()
-
-    worker = M4Worker(C.model_path(a.variant), C.parse_overrides(a.set)) if a.method == "M4" else None
-    run_step(a, a.method, todo, a.rate, worker, sink, abort_after=float("inf"))
-    fh.close()
+    with open(ans_path, "a") as fh:
+        def sink(row, answers, lat):
+            fh.write(json.dumps({"path": row["path"], "source": row["source"],
+                                 "latency_s": round(lat, 2), "answers": answers}) + "\n")
+            fh.flush()
+        worker = M4Worker(C.model_path(a.variant), a.overrides) if a.method == "M4" else None
+        run_once(a, a.method, todo, worker, sink)
 
 
-def add_args(ap):
-    ap.add_argument("--method", choices=METHODS, default="M2b")
+def add_args(ap, sweep=False):
+    if not sweep:
+        ap.add_argument("--method", choices=METHODS, default="M2b")
+        ap.add_argument("--order", type=check_order, default="grouped", help="M1 pair order (see top of file)")
+        ap.add_argument("--concurrency", type=int, default=512, help="requests in flight")
     ap.add_argument("--variant", choices=list(C.VARIANTS), default=C.DEFAULT_VARIANT)
     ap.add_argument("--set", action="append", default=[], help="engine override key=value (M4; online: give to serve.py)")
-    ap.add_argument("--period", type=float, default=C.CAMERA_PERIOD_S, help="seconds between frames per camera")
-    ap.add_argument("--slo", type=float, default=C.SLO_P95_S, help="p95 latency budget per frame (s)")
-    ap.add_argument("--abort-factor", type=float, default=4, help="stop a step when a frame waits > factor x slo")
-    ap.add_argument("--poll", type=float, default=1.0, help="M1: each prompt service polls every N s")
-    ap.add_argument("--window", type=float, default=0.5, help="M4: collection window (s)")
-    ap.add_argument("--max-batch", type=int, default=64, help="M4: flush early at this many frames")
-    ap.add_argument("--no-prime", action="store_true", help="M4: add all 5 prompts at once")
+    ap.add_argument("--seed", type=int, default=0, help="shuffled order seed")
+    ap.add_argument("--no-prime", action="store_true", help="M4: add all 5 questions at once")
     ap.add_argument("--decode-gb", type=float, default=32,
-                    help="RAM for frames prepared before the timed run: M4 decoded images (~3.7 GB per 1,000 "
-                         "frames at 1280x720), online base64 payloads (~0.3 GB per 1,000)")
+                    help="RAM for images prepared before the run: M4 decoded (~3.7 GB per 1,000 at 1280x720), "
+                         "online base64 (~0.3 GB per 1,000)")
     ap.add_argument("--url", default="http://localhost:8000/v1")
     ap.add_argument("--progress", type=float, default=60, help="progress line every N s")
     ap.add_argument("--tag", default="")
@@ -603,15 +608,13 @@ def add_args(ap):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["step", "confirm"])
+    ap.add_argument("cmd", choices=["run", "full"])
     add_args(ap)
-    ap.add_argument("--rate", type=float, default=8, help="frames/s across all cameras")
-    ap.add_argument("--duration", type=float, default=120, help="step: seconds of traffic")
-    ap.add_argument("--frames", type=int, default=0, help="confirm: limit frames (0 = all)")
+    ap.add_argument("--images", type=int, default=None, help="run: images (default 5000); full: limit (default all)")
     a = ap.parse_args()
     a.overrides = C.parse_overrides(a.set)
-    if a.cmd == "confirm":
-        confirm(a)
+    if a.cmd == "full":
+        full(a)
     else:
         w = M4Worker(C.model_path(a.variant), a.overrides) if a.method == "M4" else None
-        run_step(a, a.method, FramePool(read_manifest()).take(math.ceil(a.rate * a.duration)), a.rate, w)
+        run_once(a, a.method, FramePool(read_manifest()).take(a.images or 5000), w)

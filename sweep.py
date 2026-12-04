@@ -1,12 +1,13 @@
-"""Find each method's highest frame rate that keeps p95 latency within the budget.
+"""Run every method at saturation and record its maximum throughput and cache reuse.
 
-  python sweep.py                                  # M1 M2 M2b M3 M4, fp8, default settings
-  python sweep.py --methods M2b M3 --variant int8
-  python sweep.py --methods M3 --set max_num_batched_tokens=8192 --set async_scheduling=true
+  python sweep.py                                    # M1 (each pair order), M2, M2b, M3, M4; fp8
+  python sweep.py --methods M1 --orders grouped interleave:512 shuffled
+  python sweep.py --concurrency 256 512 1024         # check that throughput has levelled off
+  python sweep.py --methods M2b --set max_num_batched_tokens=8192
 
-Each method runs in its own process (online methods with a fresh vLLM server), so GPU memory
-and caches never carry over between methods. Search: double the rate until a step misses the
-budget, then bisect. Every step uses frames not used by earlier steps of that method.
+Each method runs in its own process (online methods with a fresh vLLM server), so GPU memory and
+caches never carry over between methods. Within a method, every run uses images that no earlier
+run used, so only the shared system prompt is already cached when a run starts.
 Then: python summarize.py   (prints the comparison and writes results/compare-<tag>.md)
 """
 import argparse, json, math, os, signal, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
@@ -47,6 +48,18 @@ def stop_server(proc):
     time.sleep(5)
 
 
+def gemm_tuned(log):
+    """Block-FP8 dense GEMM (Triton): False if vLLM used its default config, True if a tuned one,
+    "n/a" if the Triton kernel was not used (another backend, nothing to tune), None if unknown."""
+    try:
+        text = open(log, errors="ignore").read()
+    except OSError:
+        return None
+    if "Using default W8A8 Block FP8 kernel config" in text:
+        return False
+    return True if "for W8A8 Block FP8 kernel" in text else "n/a"
+
+
 def moe_tuned(log):
     """None if unknown; False if vLLM said it is using its generic MoE config."""
     try:
@@ -56,38 +69,17 @@ def moe_tuned(log):
     return False if "Using default MoE config" in text else True
 
 
-def search(a, method):
-    """Runs inside the per-method process."""
+def runs(a, method):
+    """Runs inside the per-method process: every order (M1) x every concurrency, fresh images each."""
     pool = bench.FramePool(bench.read_manifest())
-    worker = None
-    if method == "M4":
-        worker = bench.M4Worker(C.model_path(a.variant), a.overrides)
-
-    def trial(rate):
-        rows = pool.take(math.ceil(rate * a.duration))
-        return bench.run_step(a, method, rows, rate, worker)
-
-    best, best_rec, fail, r = 0.0, None, None, a.start_rate
-    while fail is None and r <= a.max_rate:
-        rec = trial(r)
-        if rec["meets_slo"]:
-            best, best_rec, r = r, rec, r * 2
-        else:
-            fail = r
-    for _ in range(a.refine):
-        if fail is None or fail - best <= max(0.25, 0.1 * best):
-            break
-        mid = (best + fail) / 2
-        rec = trial(mid)
-        if rec["meets_slo"]:
-            best, best_rec = mid, rec
-        else:
-            fail = mid
-    summary = {"kind": "max", "tag": a.tag, "method": method, "variant": a.variant, "overrides": a.overrides,
-               "max_frames_per_s": round(best, 2), "first_failing_rate": fail, "period_s": a.period,
-               "cameras_per_gpu": int(best * a.period), "slo_s": a.slo, "at_max": best_rec}
-    bench.save(summary)
-    print("RESULT", json.dumps(summary), flush=True)
+    worker = bench.M4Worker(C.model_path(a.variant), a.overrides) if method == "M4" else None
+    for order in (a.orders if method == "M1" else ["grouped"]):
+        for conc in a.concurrency:
+            r = argparse.Namespace(**vars(a)); r.order, r.concurrency = order, conc
+            rec = bench.run_once(r, method, pool.take(a.images), worker)
+            print(f"RESULT {method} {order} c={conc}: {rec['pairs_per_s']} pairs/s, "
+                  f"cache hit {rec.get('prefix_cache_hit_rate')}, "
+                  f"prefill tokens/image {rec.get('prefill_tokens_per_image')}", flush=True)
 
 
 def run_method(a, method):
@@ -135,26 +127,29 @@ def run_method(a, method):
                 p.kill()
         if server:
             stop_server(server)
-    tuned = moe_tuned(slog)
+    tuned, gemm = moe_tuned(slog), gemm_tuned(slog)
     if tuned is False:
         print(f"   note: {method} ran with vLLM's generic MoE config (run tune_moe.sh)")
+    if gemm is False:
+        print(f"   note: {method} ran with vLLM's generic block-FP8 GEMM config (see tune_gemm.sh)")
     with open("results/results.jsonl", "a") as f:
-        f.write(json.dumps({"kind": "moe_check", "tag": a.tag, "method": method, "moe_tuned": tuned}) + "\n")
+        f.write(json.dumps({"kind": "moe_check", "tag": a.tag, "method": method, "moe_tuned": tuned,
+                            "gemm_tuned": gemm}) + "\n")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--methods", nargs="+", choices=bench.METHODS, default=list(bench.METHODS))
-    bench.add_args(ap)
-    ap.add_argument("--duration", type=float, default=120, help="seconds of traffic per step")
-    ap.add_argument("--start-rate", type=float, default=4)
-    ap.add_argument("--max-rate", type=float, default=256)
-    ap.add_argument("--refine", type=int, default=3, help="bisection steps after the first failure")
+    ap.add_argument("--orders", nargs="+", type=bench.check_order, default=bench.DEFAULT_ORDERS,
+                    help="M1 pair orders (M2-M4 always keep an image's questions together)")
+    ap.add_argument("--concurrency", nargs="+", type=int, default=[512], help="requests in flight; several to check saturation")
+    ap.add_argument("--images", type=int, default=5000, help="images per run (x5 pairs)")
+    bench.add_args(ap, sweep=True)
     ap.add_argument("--_one", help=argparse.SUPPRESS)
     a = ap.parse_args()
     a.overrides = C.parse_overrides(a.set)
     if a._one:
-        search(a, a._one)
+        runs(a, a._one)
     else:
         def _exit(sig, _):  # kill / closed terminal: unwind so finally-blocks stop the server
             print(f"stopped by signal {sig}", file=sys.stderr)

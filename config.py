@@ -96,7 +96,3 @@ COMBINED_PROMPT = (
     + ", ".join(f'"q{i + 1}"' for i in range(len(PROMPTS))) + ".\n"
     + "\n".join(f"q{i + 1}: {p}" for i, p in enumerate(PROMPTS))
 )
-
-# ---------------- workload defaults ----------------
-CAMERA_PERIOD_S = 10.0   # seconds between frames from one camera (placeholder)
-SLO_P95_S = 5.0          # latency budget: all answers for a frame within this time (placeholder)

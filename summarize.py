@@ -1,4 +1,4 @@
-"""Comparison table for one sweep: max frames/s per method within the latency budget.
+"""Comparison table for one sweep: saturation throughput and cache reuse per method and pair order.
 
   python summarize.py                    # latest sweep
   python summarize.py sweep-20261205-2100
@@ -7,46 +7,50 @@ Writes results/compare-<tag>.md (and a .png chart if matplotlib is installed).
 import json, sys
 
 rows = [json.loads(l) for l in open("results/results.jsonl") if l.strip()]
-tags = [r["tag"] for r in rows if r.get("kind") == "max"]
+tags = [r["tag"] for r in rows if r.get("kind") == "run" and r.get("tag")]
 if not tags:
     sys.exit("no sweep results in results/results.jsonl")
 tag = sys.argv[1] if len(sys.argv) > 1 else tags[-1]
-maxes = {r["method"]: r for r in rows if r.get("kind") == "max" and r["tag"] == tag}
-moe = {r["method"]: r["moe_tuned"] for r in rows if r.get("kind") == "moe_check" and r["tag"] == tag}
-if not maxes:
+runs = [r for r in rows if r.get("kind") == "run" and r["tag"] == tag]
+if not runs:
     sys.exit(f"no sweep results for tag {tag}")
-steps = [r for r in rows if r.get("kind") == "step" and r["tag"] == tag]
+checks = {r["method"]: r for r in rows if r.get("kind") == "moe_check" and r["tag"] == tag}
+YN = {True: "yes", False: "NO", None: "?", "n/a": "n/a"}
 
-NAMES = {"M1": "independent calls", "M2": "5 calls at once", "M2b": "prime then fan out",
-         "M3": "one combined call", "M4": "in-process micro-batch"}
+NAMES = {"M1": "independent pairs", "M2": "5 calls at once", "M2b": "prime then fan out",
+         "M3": "one combined call", "M4": "in-process, grouped"}
+METHOD_ORDER = ["M1", "M2", "M2b", "M3", "M4"]
 fmt = lambda v, f="{}": "-" if v is None else f.format(v)
+pct = lambda v: "-" if v is None else f"{round(v * 100)}%"
 
-any_r = next(iter(maxes.values()))
-lines = [f"# Method comparison: {tag}", "",
-         f"Variant `{any_r['variant']}`, overrides `{any_r['overrides'] or 'none'}`, "
-         f"latency budget p95 ≤ {any_r['slo_s']} s, one frame per camera every {any_r['period_s']} s.", "",
-         "| Method | Max frames/s | Cameras per GPU | p95 at max (s) | Cache hit rate | Prefill tokens / frame | Output tokens / frame | MoE tuned |",
-         "|---|---:|---:|---:|---:|---:|---:|---|"]
-best = max(maxes.values(), key=lambda r: r["max_frames_per_s"])
-for m in ["M1", "M2", "M2b", "M3", "M4"]:
-    r = maxes.get(m)
-    if not r:
-        continue
-    s = r.get("at_max") or {}
-    hit = s.get("prefix_cache_hit_rate")
-    lines.append(f"| {m} {NAMES[m]}{' ⭐' if r is best else ''} | {r['max_frames_per_s']:.2f} | {r['cameras_per_gpu']} | "
-                 f"{fmt(s.get('p95_s'))} | {fmt(None if hit is None else round(hit * 100), '{}%')} | "
-                 f"{fmt(s.get('prefill_tokens_per_frame'), '{:,}')} | {fmt(s.get('out_tokens_per_frame'))} | "
-                 f"{ {True: 'yes', False: 'NO', None: '?'}[moe.get(m)] } |")
-lines += ["", f"Best: **{best['method']}** at {best['max_frames_per_s']:.2f} frames/s "
-          f"≈ {best['cameras_per_gpu']} cameras per GPU at this camera rate.",
-          "", "Prefill tokens per frame: lower = image computed fewer times. "
-          "Compare output tokens per frame before comparing speed (M3 answers in one JSON).", "",
-          "## All steps", "", "| Method | Rate | Frames/s done | p95 (s) | Hit rate | Meets budget |", "|---|---:|---:|---:|---:|---|"]
-for s in steps:
-    hit = s.get("prefix_cache_hit_rate")
-    lines.append(f"| {s['method']} | {s['rate']} | {s['frames_per_s']} | {fmt(s['p95_s'])} | "
-                 f"{fmt(None if hit is None else round(hit * 100), '{}%')} | {'yes' if s['meets_slo'] else 'no'} |")
+
+def order_key(o):  # grouped, interleave:64, ..., shuffled
+    return (0, 0) if o == "grouped" else (2, 0) if o == "shuffled" else (1, int(o.split(":")[1]))
+
+
+runs.sort(key=lambda r: (METHOD_ORDER.index(r["method"]), order_key(r["order"]), r["concurrency"]))
+best = max(runs, key=lambda r: r["pairs_per_s"])
+r0 = runs[0]
+lines = [f"# Cache throughput comparison: {tag}", "",
+         f"Variant `{r0['variant']}`, overrides `{r0['overrides'] or 'none'}`, {r0['images']:,} images "
+         f"({r0['images'] * 5:,} pairs) per run, saturated (no latency budget).", "",
+         "| Method | Pair order | In flight | Pairs/s | Images/s | Cache hit rate | Prefill tokens / image | "
+         "Output tokens / image | Job p95 (s) | Errors | Late prepared | MoE tuned | GEMM tuned |",
+         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"]
+for r in runs:
+    lines.append(f"| {r['method']} {NAMES[r['method']]}{' ⭐' if r is best else ''} | {r['order']} | {r['concurrency']} | "
+                 f"{r['pairs_per_s']:.1f} | {r['images_per_s']:.2f} | {pct(r.get('prefix_cache_hit_rate'))} | "
+                 f"{fmt(r.get('prefill_tokens_per_image'), '{:,}')} | {fmt(r.get('out_tokens_per_image'))} | "
+                 f"{fmt(r.get('job_latency_p95_s'))} | {r['errors']} | {fmt(r.get('late_prepared'))} | "
+                 f"{YN[checks.get(r['method'], {}).get('moe_tuned')]} | "
+                 f"{YN[checks.get(r['method'], {}).get('gemm_tuned')]} |")
+lines += ["", f"Best: **{best['method']}** ({best['order']}, {best['concurrency']} in flight) at "
+          f"{best['pairs_per_s']:.1f} pairs/s = {best['images_per_s']:.2f} images/s.", "",
+          "Prefill tokens per image: about one image + 5 questions means the image was computed once; "
+          "higher means it was evicted and computed again. Compare output tokens per image before comparing "
+          "speed (M3 answers all 5 questions in one JSON). Late prepared > 0: image preparation happened "
+          "inside the timed run (raise --decode-gb). GEMM tuned n/a: vLLM did not use its Triton block-FP8 "
+          "kernel, so there is nothing to tune."]
 
 text = "\n".join(lines)
 print(text)
@@ -56,13 +60,14 @@ try:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    ms = [m for m in ["M1", "M2", "M2b", "M3", "M4"] if m in maxes]
-    fig, ax = plt.subplots(figsize=(8, 3.6))
-    vals = [maxes[m]["max_frames_per_s"] for m in ms]
-    ax.barh([f"{m} {NAMES[m]}" for m in ms], vals, color=["#ff2e7e" if maxes[m] is best else "#7a8b93" for m in ms])
-    for y, v in enumerate(vals):
-        ax.text(v, y, f" {v:.1f}", va="center")
-    ax.invert_yaxis(); ax.set_xlabel(f"max frames/s with p95 ≤ {any_r['slo_s']} s")
+    labels = [f"{r['method']} {r['order']}" + (f" c{r['concurrency']}" if len({x['concurrency'] for x in runs}) > 1 else "")
+              for r in runs]
+    vals = [r["pairs_per_s"] for r in runs]
+    fig, ax = plt.subplots(figsize=(8, 0.4 * len(runs) + 1.2))
+    ax.barh(labels, vals, color=["#ff2e7e" if r is best else "#7a8b93" for r in runs])
+    for y, (v, r) in enumerate(zip(vals, runs)):
+        ax.text(v, y, f" {v:.0f}  (hit {pct(r.get('prefix_cache_hit_rate'))})", va="center", fontsize=8)
+    ax.invert_yaxis(); ax.set_xlabel("pairs/s at saturation")
     ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout(); fig.savefig(f"results/compare-{tag}.png", dpi=150)
     print(f"\nchart: results/compare-{tag}.png")
