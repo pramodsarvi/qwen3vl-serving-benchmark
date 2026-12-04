@@ -1,0 +1,16 @@
+# environments and caches
+.venv/
+__pycache__/
+*.pyc
+
+# large or generated data
+data/
+models/
+profiles/
+results/
+vllm-src/
+
+# tuned kernel configs are GPU-specific; commit them deliberately if wanted
+moe_configs/
+
+.DS_Store
