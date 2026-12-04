@@ -19,6 +19,11 @@ def yes_no(text):
     return m.group(1).lower() if m else None
 
 
+def as_text(v):
+    """JSON answer value -> text; true/false count as yes/no."""
+    return ("yes" if v else "no") if isinstance(v, bool) else str(v)
+
+
 def generate(llm, tmpl, items, max_tokens):
     """items: [(path, question)] -> list of answer texts, in order."""
     from vllm import SamplingParams
@@ -37,7 +42,7 @@ def fire(a, llm, model):
                      C.MAX_TOKENS_COMBINED if a.combined else C.MAX_TOKENS_SEPARATE)
     stats = {}
     for r, t in zip(rows, texts):
-        ans = yes_no((parse_json(t) or {}).get(key, "") if a.combined else t)
+        ans = yes_no(as_text((parse_json(t) or {}).get(key, "")) if a.combined else t)
         s = stats.setdefault(r["label"], {"n": 0, "yes": 0, "unparsed": 0})
         s["n"] += 1; s["yes"] += ans == "yes"; s["unparsed"] += ans is None
     lines = [f"# Fire / smoke check ({'combined JSON' if a.combined else 'separate prompt'}, {a.variant})", "",
@@ -56,7 +61,8 @@ def fire(a, llm, model):
 
 
 def combined(a, llm, model):
-    rows = random.Random(0).sample(read_manifest(), a.frames)
+    manifest = read_manifest()
+    rows = random.Random(0).sample(manifest, min(a.frames, len(manifest)))
     tmpl = templates(model, C.PROMPTS + [C.COMBINED_PROMPT])
     sep = generate(llm, tmpl, [(r["path"], q) for r in rows for q in C.PROMPTS], C.MAX_TOKENS_SEPARATE)
     com = generate(llm, tmpl, [(r["path"], C.COMBINED_PROMPT) for r in rows], C.MAX_TOKENS_COMBINED)
@@ -68,7 +74,7 @@ def combined(a, llm, model):
             bad += 1
             continue
         for i in range(n):
-            s, c = sep[k * n + i], str(j.get(f"q{i + 1}", ""))
+            s, c = sep[k * n + i], as_text(j.get(f"q{i + 1}", ""))
             a1, a2 = yes_no(s), yes_no(c)
             if a1 is None:  # not a yes/no question: compare the numbers in the answers
                 a1, a2 = re.findall(r"\d+", s), re.findall(r"\d+", c)

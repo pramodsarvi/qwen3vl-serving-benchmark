@@ -61,6 +61,10 @@ def video_job(args):
     except Exception as e:
         print("skip", video, e)
         return []
+    if dur <= 0:
+        print("skip", video, "zero duration")
+        return []
+    shutil.rmtree(out_dir, ignore_errors=True)  # stale frames from an earlier run would be picked up
     os.makedirs(out_dir, exist_ok=True)
     step = dur / n
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video,
@@ -80,7 +84,10 @@ def prepare_source(name, kind, path, count, pool):
     if kind == "video":
         vids = files(path, VIDEO_EXT)
         assert vids, f"no videos in {path}"
-        jobs = [(v, f"{OUT}/{name}/{os.path.splitext(os.path.basename(v))[0]}", n)
+        # camera folder from the path below the source root, so same-named videos in different
+        # sub-folders don't write into one folder
+        cam = lambda v: os.path.splitext(os.path.relpath(v, path))[0].replace(os.sep, "__")
+        jobs = [(v, f"{OUT}/{name}/{cam(v)}", n)
                 for v, n in zip(vids, spread(count, len(vids))) if n > 0]
         for res, (_, out_dir, _) in zip(pool.map(video_job, jobs), jobs):
             rows += [(p, name, f"{name}/{os.path.basename(out_dir)}", ts) for p, ts in res]
@@ -92,7 +99,8 @@ def prepare_source(name, kind, path, count, pool):
             imgs = files(seq, IMAGE_EXT)
             if not imgs or n == 0:
                 continue
-            idx = sorted({round(i * (len(imgs) - 1) / max(n - 1, 1)) for i in range(min(n, len(imgs)))})
+            m = min(n, len(imgs))
+            idx = sorted({round(i * (len(imgs) - 1) / max(m - 1, 1)) for i in range(m)})
             cam = f"{name}/{os.path.basename(seq)}"
             jobs += [(imgs[i], f"{OUT}/{cam}/{i:06d}.jpg", i) for i in idx]
         for r, j in zip(pool.map(copy_job, jobs, chunksize=64), jobs):
@@ -142,7 +150,7 @@ if __name__ == "__main__":
     ap.add_argument("--clean", action="store_true", help="delete data/images first")
     a = ap.parse_args()
     assert a.source or a.coco or a.quality, "nothing to do; see --help"
-    if a.source and not shutil.which("ffmpeg") and any(":video:" in s for s in a.source):
+    if any(":video:" in s for s in a.source) and not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
         raise SystemExit("ffmpeg/ffprobe not found (setup.sh installs it)")
     if a.clean:
         shutil.rmtree(OUT, ignore_errors=True)

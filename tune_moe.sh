@@ -25,11 +25,18 @@ echo "GPU: $GPU | vLLM $VLLM_VER | variant $VARIANT ($DTYPE)"
 echo "Configs shipped with vLLM for E=128,N=768 on this GPU:"
 ls "$VLLM_DIR/model_executor/layers/fused_moe/configs/" | grep "E=128,N=768" | grep -i "${GPU// /_}" \
   || echo "  none -> vLLM uses generic defaults; tuning should help"
-ls moe_configs 2>/dev/null | grep -i "$DTYPE" && echo "(already tuned in moe_configs/; delete to re-tune)"
+if ls moe_configs 2>/dev/null | grep -qF "E=128,N=768,device_name=${GPU// /_},dtype=$DTYPE"; then
+  echo "already tuned in moe_configs/ for $DTYPE (delete the file to re-tune)"; exit 0; fi
 
 # 2. The tuner lives in the vLLM source repo, not in the pip wheel: fetch the matching version.
-[ -d vllm-src ] || git clone --depth 1 --branch "v${VLLM_VER%%+*}" https://github.com/vllm-project/vllm.git vllm-src
-python vllm-src/benchmarks/kernels/benchmark_moe.py --help | grep -q -- "$DTYPE" || [ "$DTYPE" = auto ] || {
+#    Dev builds (e.g. 0.11.1.dev12+g...) have no release tag: fall back to main.
+#    One folder per installed version, so an upgrade never reuses an old tuner.
+SRC="vllm-src-$VLLM_VER"
+[ -d "$SRC" ] || git clone --depth 1 --branch "v${VLLM_VER%%+*}" https://github.com/vllm-project/vllm.git "$SRC" \
+  || git clone --depth 1 https://github.com/vllm-project/vllm.git "$SRC"
+python -c "import ray" 2>/dev/null || uv pip install ray   # benchmark_moe.py runs its workers with ray
+HELP=$(python "$SRC"/benchmarks/kernels/benchmark_moe.py --help 2>&1 || true)
+grep -q -- "$DTYPE" <<<"$HELP" || [ "$DTYPE" = auto ] || {
   echo "WARNING: this vLLM's benchmark_moe.py does not list --dtype $DTYPE."
   echo "         vLLM will use its generic config for $VARIANT; the sweep log records this (MoE tuned = NO)."
   exit 0; }
@@ -40,10 +47,13 @@ python vllm-src/benchmarks/kernels/benchmark_moe.py --help | grep -q -- "$DTYPE"
 mkdir -p moe_configs
 cd moe_configs
 tune() {
-  python ../vllm-src/benchmarks/kernels/benchmark_moe.py --model "$1" --tp-size 1 --dtype "$DTYPE" --tune \
+  python "../$SRC"/benchmarks/kernels/benchmark_moe.py --model "$1" --tp-size 1 --dtype "$DTYPE" --tune \
     --batch-size 1 8 16 32 64 128 256 512 1024 2048 4096 8192 16384
 }
-tune "$MODEL" || { [ -n "$TEXT_MODEL" ] && echo "retrying with $TEXT_MODEL" && tune "$TEXT_MODEL"; }
+if ! tune "$MODEL"; then
+  [ -n "$TEXT_MODEL" ] || { echo "tuning failed and there is no text-model fallback for $VARIANT"; exit 1; }
+  echo "retrying with $TEXT_MODEL"; tune "$TEXT_MODEL"
+fi
 cd ..
 echo "Tuned configs:"; ls moe_configs/*.json
 echo "Next: python profile_run.py --variant $VARIANT, then python sweep.py --variant $VARIANT"

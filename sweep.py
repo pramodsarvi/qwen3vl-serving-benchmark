@@ -9,7 +9,7 @@ and caches never carry over between methods. Search: double the rate until a ste
 budget, then bisect. Every step uses frames not used by earlier steps of that method.
 Then: python summarize.py   (prints the comparison and writes results/compare-<tag>.md)
 """
-import argparse, json, math, os, subprocess, sys, time, urllib.request
+import argparse, json, math, os, signal, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 import config as C
 import bench
 
@@ -26,8 +26,25 @@ def wait_health(proc, url, log, timeout=1200):
             return
         except Exception:
             time.sleep(5)
-    proc.terminate()
     sys.exit(f"server not healthy after {timeout}s; see {log}")
+
+
+def stop_server(proc):
+    """Stop the server and its engine-core child processes (own process group), so GPU memory is
+    free before the next method's server starts."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(90)
+    except subprocess.TimeoutExpired:
+        pass
+    except ProcessLookupError:
+        return
+    try:  # anything left in the group (e.g. an engine core the parent did not reap)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    time.sleep(5)
 
 
 def moe_tuned(log):
@@ -80,27 +97,44 @@ def run_method(a, method):
     if method in bench.ONLINE:
         slog = f"{LOGS}/{a.tag}-{method}-server.log"
         C.tuned_moe_env()
-        cmd = C.serve_cmd(C.model_path(a.variant), a.overrides)
+        try:  # a server left running would answer the health check and get benchmarked instead
+            urllib.request.urlopen(a.url.rsplit("/v1", 1)[0] + "/health", timeout=3)
+            sys.exit(f"a server is already running at {a.url}; stop it first (sweep starts its own)")
+        except urllib.error.HTTPError:  # any HTTP answer (e.g. 503 while loading) means the port is taken
+            sys.exit(f"something is already answering at {a.url}; stop it first (sweep starts its own)")
+        except OSError:
+            pass
+        port = urllib.parse.urlparse(a.url).port or 8000
+        cmd = C.serve_cmd(C.model_path(a.variant), a.overrides, port=port)
         print(f"== {method}: starting server ({' '.join(cmd[:3])} ...), log {slog}", flush=True)
-        server = subprocess.Popen(cmd, stdout=open(slog, "w"), stderr=subprocess.STDOUT)
-        wait_health(server, a.url, slog)
+        server = subprocess.Popen(cmd, stdout=open(slog, "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            wait_health(server, a.url, slog)
+        except BaseException:  # not healthy, or Ctrl-C while loading
+            stop_server(server)
+            raise
     else:
         slog = log
         print(f"== {method}: in-process engine, log {log}", flush=True)
     child = [sys.executable, __file__, "--_one", method] + sys.argv[1:]
-    with open(log, "w") as lf:  # tee the child's output to the console and the log
-        p = subprocess.Popen(child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for line in p.stdout:
-            lf.write(line); lf.flush()
-            if not line.startswith(("INFO", "WARNING", "(EngineCore")) or "RESULT" in line:
-                print(line, end="", flush=True)
-        p.wait()
-    if server:
-        server.terminate()
-        try:
-            server.wait(60)
-        except subprocess.TimeoutExpired:
-            server.kill()
+    p = None
+    try:
+        with open(log, "w") as lf:  # tee the child's output to the console and the log
+            p = subprocess.Popen(child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for line in p.stdout:
+                lf.write(line); lf.flush()
+                if not line.startswith(("INFO", "WARNING", "(EngineCore")) or "RESULT" in line:
+                    print(line, end="", flush=True)
+            p.wait()
+    finally:  # also when interrupted: stop the child (M4 holds the GPU) and the server (own session)
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if server:
+            stop_server(server)
     tuned = moe_tuned(slog)
     if tuned is False:
         print(f"   note: {method} ran with vLLM's generic MoE config (run tune_moe.sh)")
@@ -122,6 +156,11 @@ if __name__ == "__main__":
     if a._one:
         search(a, a._one)
     else:
+        def _exit(sig, _):  # kill / closed terminal: unwind so finally-blocks stop the server
+            print(f"stopped by signal {sig}", file=sys.stderr)
+            raise SystemExit(128 + sig)  # shell convention, so tune_grid.sh can tell "killed" from "failed"
+        signal.signal(signal.SIGTERM, _exit)
+        signal.signal(signal.SIGHUP, _exit)
         if not a.tag:
             a.tag = "sweep-" + time.strftime("%Y%m%d-%H%M")
             sys.argv += ["--tag", a.tag]

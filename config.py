@@ -52,10 +52,10 @@ def engine_args(overrides=None):
     return {k: v for k, v in args.items() if v is not None}
 
 
-def serve_cmd(model, overrides=None, port=8000, local_media="data"):
-    """`vllm serve` command line built from the same ENGINE_ARGS as the offline engine."""
-    cmd = ["vllm", "serve", model, "--port", str(port),
-           "--allowed-local-media-path", os.path.abspath(local_media)]
+def serve_cmd(model, overrides=None, port=8000):
+    """`vllm serve` command line built from the same ENGINE_ARGS as the offline engine.
+    No --allowed-local-media-path: requests carry images as base64, never as file paths."""
+    cmd = ["vllm", "serve", model, "--port", str(port)]
     for k, v in engine_args(overrides).items():
         flag = "--" + k.replace("_", "-")
         if v is True:

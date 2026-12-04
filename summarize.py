@@ -13,6 +13,8 @@ if not tags:
 tag = sys.argv[1] if len(sys.argv) > 1 else tags[-1]
 maxes = {r["method"]: r for r in rows if r.get("kind") == "max" and r["tag"] == tag}
 moe = {r["method"]: r["moe_tuned"] for r in rows if r.get("kind") == "moe_check" and r["tag"] == tag}
+if not maxes:
+    sys.exit(f"no sweep results for tag {tag}")
 steps = [r for r in rows if r.get("kind") == "step" and r["tag"] == tag]
 
 NAMES = {"M1": "independent calls", "M2": "5 calls at once", "M2b": "prime then fan out",
@@ -33,7 +35,7 @@ for m in ["M1", "M2", "M2b", "M3", "M4"]:
     s = r.get("at_max") or {}
     hit = s.get("prefix_cache_hit_rate")
     lines.append(f"| {m} {NAMES[m]}{' ⭐' if r is best else ''} | {r['max_frames_per_s']:.2f} | {r['cameras_per_gpu']} | "
-                 f"{fmt(s.get('p95_s'))} | {fmt(hit and round(hit * 100), '{}%')} | "
+                 f"{fmt(s.get('p95_s'))} | {fmt(None if hit is None else round(hit * 100), '{}%')} | "
                  f"{fmt(s.get('prefill_tokens_per_frame'), '{:,}')} | {fmt(s.get('out_tokens_per_frame'))} | "
                  f"{ {True: 'yes', False: 'NO', None: '?'}[moe.get(m)] } |")
 lines += ["", f"Best: **{best['method']}** at {best['max_frames_per_s']:.2f} frames/s "
@@ -44,7 +46,7 @@ lines += ["", f"Best: **{best['method']}** at {best['max_frames_per_s']:.2f} fra
 for s in steps:
     hit = s.get("prefix_cache_hit_rate")
     lines.append(f"| {s['method']} | {s['rate']} | {s['frames_per_s']} | {fmt(s['p95_s'])} | "
-                 f"{fmt(hit and round(hit * 100), '{}%')} | {'yes' if s['meets_slo'] else 'no'} |")
+                 f"{fmt(None if hit is None else round(hit * 100), '{}%')} | {'yes' if s['meets_slo'] else 'no'} |")
 
 text = "\n".join(lines)
 print(text)

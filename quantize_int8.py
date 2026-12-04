@@ -1,13 +1,13 @@
 """Make an INT8 (W8A8) copy of Qwen3-VL-30B-A3B for vLLM, with llm-compressor.
 
-  python quantize_int8.py                 # -> models/Qwen3-VL-30B-A3B-Instruct-W8A8-INT8
+  .venv-quant/bin/python quantize_int8.py   # -> models/Qwen3-VL-30B-A3B-Instruct-W8A8-INT8
 Then benchmark it with --variant int8 and check answers with eval_quality.py --variant int8.
 
 Scheme: weights INT8 per output channel, activations INT8 per token, computed on the fly
 (no calibration data). Quantized: the language model's linear layers, including the experts.
 Kept in BF16: vision encoder, lm_head and the MoE router (gate), which are small and sensitive.
 
-Requirements: llmcompressor (setup.sh --with-int8), ~70 GB CPU RAM (BF16 weights load on CPU),
+Requirements: llmcompressor in its own venv (setup.sh --with-int8 makes .venv-quant), ~70 GB CPU RAM (BF16 weights load on CPU),
 ~65 GB free disk. Takes roughly 20-60 min.
 
 Note: on Blackwell, INT8 and FP8 tensor cores have the same peak rate and FP8 usually keeps

@@ -97,7 +97,7 @@ accuracy better, so INT8 is a measured comparison, not an expected speed-up. It 
 result portable to GPUs without FP8 (e.g. Ampere).
 - [x] Script: `quantize_int8.py` (llm-compressor, W8A8: INT8 weights per channel, INT8
       activations per token, no calibration data; vision encoder, lm_head and MoE router kept BF16).
-- [ ] `./setup.sh --with-int8`, then `python quantize_int8.py` (~70 GB CPU RAM, ~65 GB disk).
+- [ ] `./setup.sh --with-int8`, then `.venv-quant/bin/python quantize_int8.py` (~70 GB CPU RAM, ~65 GB disk).
 - [ ] Check the script's "expert Linear layers found" line: 0 means experts stayed BF16 →
       upgrade llm-compressor / transformers first.
 - [ ] Tune its MoE kernels (Phase 2 last step), profile it (`--variant int8`).

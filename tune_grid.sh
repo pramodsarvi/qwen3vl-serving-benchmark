@@ -10,7 +10,11 @@ STAMP=$(date +%Y%m%d-%H%M)
 
 run() {  # run <name> [--set k=v ...]
   local name=$1; shift
-  python sweep.py --methods "$METHOD" --variant "$VARIANT" --tag "tune-$STAMP-$name" "$@"
+  # one failing setting (e.g. unsupported with this vLLM) must not stop the rest of the grid
+  local rc=0
+  python sweep.py --methods "$METHOD" --variant "$VARIANT" --tag "tune-$STAMP-$name" "$@" || rc=$?
+  if [ "$rc" -gt 128 ]; then echo "sweep was stopped; stopping the grid"; exit "$rc"; fi
+  [ "$rc" -eq 0 ] || echo "!! $name failed; see results/logs/tune-$STAMP-$name-*"
 }
 
 run base
@@ -25,6 +29,6 @@ run ngram          --set 'speculative_config={"method":"ngram","num_speculative_
 
 echo
 for t in base async chunk8k chunk32k seqs512 px640 px960 ngram; do
-  python summarize.py "tune-$STAMP-$t" | grep -E "^Best:" | sed "s/^/$t: /"
+  { python summarize.py "tune-$STAMP-$t" 2>/dev/null | grep -E "^Best:" || echo "no result"; } | sed "s/^/$t: /"
 done
 echo "Image-size settings change answers: re-run eval_quality.py with the same --set before adopting them."
