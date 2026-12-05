@@ -1,17 +1,20 @@
 """Shared settings: every method, the server and the offline engine use these, so runs are comparable.
 
 Override engine settings without editing this file:  --set max_num_batched_tokens=8192
-Pick a weight format:                                 --variant fp8 | int8 | bf16
+Pick a weight format:                                 --variant bf16 | int8 | fp8
 """
 import json, os
 
 # ---------------- model variants ----------------
+# Target GPU: RTX A6000 (Ampere, 48 GB). Ampere has INT8 tensor cores but no FP8 ones, so BF16 is
+# the default, INT8 W8A8 is the format that may be faster, and FP8 runs weight-only (Marlin kernels,
+# compute in BF16): it saves memory, not compute.
 VARIANTS = {
-    "fp8": "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8",               # official FP8 (default)
-    "bf16": "Qwen/Qwen3-VL-30B-A3B-Instruct",                   # reference quality, ~61 GB
-    "int8": "models/Qwen3-VL-30B-A3B-Instruct-W8A8-INT8",       # made by quantize_int8.py
+    "bf16": "Qwen/Qwen3-VL-4B-Instruct",                        # official, ~9 GB (default)
+    "int8": "models/Qwen3-VL-4B-Instruct-W8A8-INT8",            # made by quantize_int8.py, ~5 GB
+    "fp8": "Qwen/Qwen3-VL-4B-Instruct-FP8",                     # official FP8; weight-only on Ampere
 }
-DEFAULT_VARIANT = "fp8"
+DEFAULT_VARIANT = "bf16"
 
 
 def model_path(variant=None):
@@ -23,7 +26,7 @@ MAX_PIXELS = 1280 * 720  # image size cap -> ~900 image tokens per frame
 ENGINE_ARGS = {
     "max_model_len": 8192,
     "gpu_memory_utilization": 0.92,
-    "kv_cache_dtype": "fp8",
+    "kv_cache_dtype": "auto",                  # BF16 KV, ~144 KB/token; fp8 KV is tried in tune_grid.sh
     "enable_prefix_caching": True,
     "max_num_seqs": 256,
     "max_num_batched_tokens": 16384,          # prefill chunk size per step (tuned in Phase 6)

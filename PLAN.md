@@ -1,12 +1,12 @@
-# Qwen3-VL-30B-A3B serving plan: maximum throughput with the image prefix cache
+# Qwen3-VL-4B serving plan: maximum throughput with the image prefix cache
 
 ## 1. Goal
 Find the serving method that answers the most image–question pairs per second on one
-NVIDIA RTX PRO 6000 (96 GB) by computing each image **once** and reusing it from vLLM's prefix
+NVIDIA RTX A6000 (48 GB) by computing each image **once** and reusing it from vLLM's prefix
 cache for all 5 of its questions. This is a throughput experiment: images are submitted as jobs
 (one image + 5 questions), the GPU is kept saturated, and there is no latency budget. vLLM runs
-with its out-of-the-box kernels (no MoE or GEMM kernel tuning); the weight format (FP8 vs INT8)
-and engine settings are compared.
+with its out-of-the-box kernels (no kernel tuning); the weight format (BF16 vs INT8) and engine
+settings are compared.
 
 **Deliverable:** a measured comparison of the serving methods (pairs/s, cache hit rate, prefill
 tokens per image), how cache reuse falls as an image's questions are spread apart, and the
@@ -15,10 +15,10 @@ winning configuration.
 ## 2. Scenario
 | Item | Value |
 |---|---|
-| Model | Qwen/Qwen3-VL-30B-A3B-Instruct (MoE: 30B total, ~3B active; 128 experts, top-8) |
-| Weight formats | FP8 (default, official checkpoint), INT8 W8A8 (made locally), BF16 (reference) |
-| Engine | vLLM (recent release with Blackwell / CUDA 12.8+ support) |
-| GPU | 1 × RTX PRO 6000, 96 GB |
+| Model | Qwen/Qwen3-VL-4B-Instruct (dense, ~4.4B parameters incl. vision encoder; ~900 tokens per image) |
+| Weight formats | BF16 (default, official), INT8 W8A8 (made locally), FP8 (official; weight-only on Ampere) |
+| Engine | vLLM 0.11+ (Qwen3-VL support) |
+| GPU | 1 × RTX A6000, 48 GB (Ampere: INT8 tensor cores, no FP8 ones) |
 | Input | still images only (frames extracted from the datasets); no video input to the model |
 | Job | one image with its 5 questions, submitted as fast as vLLM accepts (saturation) |
 | Requests | image inline as base64 JPEG, never a file path |
@@ -39,9 +39,12 @@ winning configuration.
   (≈ one image + 5 questions means the image was computed once).
 - **Reuse distance decides reuse:** an image's questions that arrive far apart (other images in
   between) find it evicted. M1 measures this with pair orders from grouped to shuffled.
-- **KV cache capacity:** ~48 KB/token (FP8 KV) and ~60 GB free → ~1,300 images cached at once.
+- **KV cache capacity:** ~144 KB/token (BF16 KV: 36 layers × 8 KV heads × 128 × 2 × 2 bytes) and
+  ~31 GB free after ~9 GB of weights and working memory → ~215K tokens ≈ **~220 images** cached at
+  once, shared with requests in flight. FP8 KV (tried in Phase 6) would roughly double that.
+  The M1 orders (`interleave:32`, `128`, `512`) are chosen around this.
 - **Continuous batching** inside vLLM does GPU-level batching in every method.
-- **One GPU:** expert parallelism does not apply; with more GPUs, run one model copy per GPU.
+- **One GPU:** one model copy; with more GPUs, run one copy per GPU.
 - **Speculative decoding:** little expected gain at saturation (busy GPU, short answers,
   prefill-heavy); tested once as an n-gram option in Phase 6.
 
@@ -83,26 +86,25 @@ python prepare_data.py \
       `python prepare_data.py --quality /data/fire_quality`
 
 ### Phase 2 — Baseline profile (optional, ~15 min)
-Kernels are used as vLLM ships them: no MoE or dense GEMM tuning. vLLM may log "Using default MoE
-config" on this GPU; that is expected and accepted.
+Kernels are used as vLLM ships them: no kernel tuning.
 - [x] Script: `profile_run.py` (GPU time by category).
-- [ ] `python profile_run.py` → note where GPU time goes (MoE, attention, dense GEMM), for context.
+- [ ] `python profile_run.py` → note where GPU time goes (attention, dense GEMM, vision), for context.
 
-### Phase 3 — INT8 quantization (~1–1.5 h)
-On Blackwell, INT8 and FP8 tensor cores have the same peak rate and FP8 usually keeps
-accuracy better, so INT8 is a measured comparison, not an expected speed-up. It also makes the
-result portable to GPUs without FP8 (e.g. Ampere).
+### Phase 3 — INT8 quantization (~15–30 min)
+The A6000 has INT8 tensor cores at about twice the BF16 rate and no FP8 ones, so INT8 W8A8 is the
+format that may be faster here (FP8 would only run weight-only, computing in BF16). Quality is
+checked in Phase 7.
 - [x] Script: `quantize_int8.py` (llm-compressor, W8A8: INT8 weights per channel, INT8
-      activations per token, no calibration data; vision encoder, lm_head and MoE router kept BF16).
-- [ ] `./setup.sh --with-int8`, then `.venv-quant/bin/python quantize_int8.py` (~70 GB CPU RAM, ~65 GB disk).
-- [ ] Check the script's "expert Linear layers found" line: 0 means experts stayed BF16 →
-      upgrade llm-compressor / transformers first.
+      activations per token, no calibration data; vision encoder and lm_head kept BF16).
+- [ ] `./setup.sh --with-int8`, then `.venv-quant/bin/python quantize_int8.py` (~16 GB CPU RAM, ~10 GB disk).
 - [ ] Optionally profile it (`--variant int8`).
 - [ ] Compare in Phase 5b (5,000-image A/B) and in Phase 7 (quality).
 
 ### Phase 4 — Benchmark code
 - [x] Shared settings for server and offline engine (`config.py`, `serve.py`, `--set` overrides).
 - [x] Prompt layout: system → image → question; placeholders for the 5 questions.
+- [x] Online methods send from `--workers` client processes (default 25); `--concurrency` is the
+      total in flight, split across them, with the pair order dealt round-robin so reuse is unchanged.
 - [x] Jobs: one image + 5 questions; saturation with `--concurrency` requests in flight;
       fresh images per run; images prepared before the clock starts (`--decode-gb`).
 - [x] Methods M1 (pair orders), M2, M2b, M3 (online, base64 images) and M4 (in-process) in `bench.py`.
@@ -113,27 +115,29 @@ result portable to GPUs without FP8 (e.g. Ampere).
 - [x] Tested on a Mac against a mock server. Not yet run with vLLM.
 
 ### Phase 5 — Method comparison (~1.5–2.5 h, unattended)
-- [ ] `python sweep.py` (all methods, M1 in every order, FP8) → `python summarize.py`
+- [ ] `python sweep.py` (all methods, M1 in every order, BF16) → `python summarize.py`
 - [ ] Check saturation once: `python sweep.py --methods M2b --concurrency 256 512 1024`
       (throughput should level off; use the smallest level that reaches it).
+- [ ] Check the client is not the limit: rerun the best online method with `--workers 50`;
+      if pairs/s rises, use the higher worker count for every online run.
 - [ ] Output: `results/compare-<tag>.md` / `.png`, raw `results/results.jsonl`.
 
-### Phase 5b — FP8 vs INT8 on a small subset (~20–30 min)
-INT8 is not expected to be faster, so it gets one small A/B instead of a full sweep: the winning
-method only, 5,000 images (25K pairs) per variant. Each sweep starts its image pool at the start of
-the manifest, so both variants see the same 5,000 images.
+### Phase 5b — BF16 vs INT8 on a small subset (~20–30 min)
+One small A/B instead of a full sweep: the winning method only, 5,000 images (25K pairs) per
+variant. Each sweep starts its image pool at the start of the manifest, so both variants see the
+same 5,000 images.
 ```bash
-python sweep.py --methods <winner> --orders <winning order if M1> --images 5000 --variant fp8  --tag fp8-vs-int8
-python sweep.py --methods <winner> --orders <winning order if M1> --images 5000 --variant int8 --tag fp8-vs-int8
-python summarize.py fp8-vs-int8
+python sweep.py --methods <winner> --orders <winning order if M1> --images 5000 --variant bf16 --tag bf16-vs-int8
+python sweep.py --methods <winner> --orders <winning order if M1> --images 5000 --variant int8 --tag bf16-vs-int8
+python summarize.py bf16-vs-int8
 ```
-- [ ] Run the A/B; keep INT8 only if it is faster and passes the Phase 7 quality check.
+- [ ] Run the A/B; adopt INT8 only if it is faster and passes the Phase 7 quality check.
+- [ ] Optional: the same with `--variant fp8` (less memory for weights, so more cache; no faster compute).
 
 ### Phase 6 — Tune the winner's engine settings (~1–1.5 h)
 - [x] Script: `tune_grid.sh` (async scheduling, prefill chunk size, max sequences, image size
-      cap, n-gram speculative decoding).
+      cap, FP8 KV cache, n-gram speculative decoding).
 - [ ] `METHOD=<winner> ./tune_grid.sh`; adopt settings that raise pairs/s.
-- [ ] Optional later: NVFP4 weights (Blackwell FP4) as another variant, with a quality check.
 
 ### Phase 7 — Quality checks (~30 min)
 - [x] Script: `eval_quality.py`.
@@ -142,7 +146,7 @@ python summarize.py fp8-vs-int8
 - [ ] M3: `python eval_quality.py combined` (JSON failures, agreement with separate answers).
 - [ ] Any setting that changes answers (image size, INT8) is rechecked before adoption.
 
-### Phase 8 — Full run (~1.5 h at an assumed ~100 pairs/s)
+### Phase 8 — Full run (~2.5–3.5 h at an assumed ~40–55 pairs/s)
 - [ ] `python bench.py full --method <winner>` on all 100K images
       (resumable; answers in `results/full-*/answers.jsonl`).
 - [ ] Confirm stable throughput, cache reuse as in the sweep, no memory growth, no errors.
@@ -157,16 +161,16 @@ python summarize.py fp8-vs-int8
 | 0 Environment | 30–45 min | yes |
 | 1 Data | 2–4 h | start downloads, then unattended |
 | 2 Baseline profile (optional) | ~15 min | unattended |
-| 3 INT8 quantization | ~1–1.5 h (CPU; can overlap Phase 1) | unattended |
-| 5 Method comparison (FP8) | 1.5–2.5 h | unattended |
-| 5b FP8 vs INT8, 5,000 images | 20–30 min | unattended |
+| 3 INT8 quantization | 15–30 min (CPU; can overlap Phase 1) | unattended |
+| 5 Method comparison (BF16) | 1.5–2.5 h | unattended |
+| 5b BF16 vs INT8, 5,000 images | 20–30 min | unattended |
 | 6 Tuning | 1–1.5 h | unattended |
 | 7 Quality checks | ~30 min | review results |
-| 8 Full run | ~1.5 h | unattended |
-| **Total** | **~8–12 h over 1–2 days** | |
+| 8 Full run | 2.5–3.5 h | unattended |
+| **Total** | **~9–13 h over 1–2 days** | |
 
 ## 8. Success criteria
-- Each method's saturation throughput (pairs/s) is measured with FP8; the winner is compared
+- Each method's saturation throughput (pairs/s) is measured with BF16; the winner is compared
   with INT8 on the same 5,000 images.
 - The winner computes the image ≈ once per job (prefill tokens per image ≈ one image + 5 questions).
 - M1's hit rate and throughput are measured from grouped to shuffled order.
@@ -177,8 +181,8 @@ python summarize.py fp8-vs-int8
 | Risk | Mitigation |
 |---|---|
 | vLLM API differences (engine API, metrics, flags) | pin the version; fix on first run |
-| INT8 experts not quantized (fused expert tensors) | script counts expert layers and warns |
-| INT8 accuracy loss | Phase 7 checks; FP8 stays default |
+| INT8 accuracy loss | Phase 7 checks; BF16 stays default |
+| 4B answers too weak for the questions | Phase 7 fire check; step up to Qwen3-VL-8B (same harness, change `VARIANTS`) |
 | Simultaneous prompts don't share the cache (M2) | M2b and M3 cover this |
 | Client-side preparation in the timed run | images prepared before the start; `late_prepared` reported |
 | Answer length differs between methods (M3) | output tokens per frame reported |

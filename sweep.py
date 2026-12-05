@@ -1,6 +1,6 @@
 """Run every method at saturation and record its maximum throughput and cache reuse.
 
-  python sweep.py                                    # M1 (each pair order), M2, M2b, M3, M4; fp8
+  python sweep.py                                    # M1 (each pair order), M2, M2b, M3, M4; bf16
   python sweep.py --methods M1 --orders grouped interleave:512 shuffled
   python sweep.py --concurrency 256 512 1024         # check that throughput has levelled off
   python sweep.py --methods M2b --set max_num_batched_tokens=8192

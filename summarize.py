@@ -2,7 +2,7 @@
 
   python summarize.py                    # latest sweep
   python summarize.py sweep-20261205-2100
-  python summarize.py fp8-vs-int8        # two sweeps run with the same --tag, one per --variant
+  python summarize.py bf16-vs-int8       # two sweeps run with the same --tag, one per --variant
 Writes results/compare-<tag>.md (and a .png chart if matplotlib is installed).
 """
 import json, sys

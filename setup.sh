@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# One-time setup on the RTX PRO 6000 machine (Linux, NVIDIA driver >= 570 for Blackwell).
-#   ./setup.sh             # vLLM + FP8 weights
-#   ./setup.sh --with-int8 # also BF16 weights + a separate .venv-quant with llm-compressor
+# One-time setup on the RTX A6000 machine (Linux, Ampere, recent NVIDIA driver).
+#   ./setup.sh             # vLLM + Qwen3-VL-4B weights (BF16 and the official FP8)
+#   ./setup.sh --with-int8 # also a separate .venv-quant with llm-compressor (to make the INT8 model)
 #                          # (kept apart: llm-compressor can change torch/transformers versions vLLM needs)
 set -euo pipefail
 
@@ -12,7 +12,7 @@ command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; e
 uv venv .venv --python 3.12 --allow-existing
 source .venv/bin/activate
 
-# Recent vLLM wheels are built for CUDA 12.8+, which Blackwell (sm_120) needs.
+# Qwen3-VL needs a recent vLLM (0.11+).
 # Pin the version once it works (e.g. vllm==X.Y.Z) so later runs are comparable.
 uv pip install "vllm>=0.11" openai httpx pillow numpy matplotlib
 
@@ -28,9 +28,9 @@ EOF
 # Pre-download weights so no benchmark includes download time.
 # Newer huggingface_hub ships `hf`; older ones only `huggingface-cli`.
 hfdl() { if command -v hf >/dev/null; then hf download "$@"; else huggingface-cli download "$@"; fi; }
-hfdl Qwen/Qwen3-VL-30B-A3B-Instruct-FP8
+hfdl Qwen/Qwen3-VL-4B-Instruct       # BF16 (default; also the source for INT8), ~9 GB
+hfdl Qwen/Qwen3-VL-4B-Instruct-FP8   # official FP8 (weight-only on Ampere), ~5 GB
 if [ "${1:-}" = "--with-int8" ]; then
-  hfdl Qwen/Qwen3-VL-30B-A3B-Instruct   # BF16 source for INT8 (~61 GB)
   deactivate
   uv venv .venv-quant --python 3.12 --allow-existing
   VIRTUAL_ENV=.venv-quant uv pip install llmcompressor

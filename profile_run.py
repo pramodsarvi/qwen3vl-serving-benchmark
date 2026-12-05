@@ -1,6 +1,6 @@
 """Profile a short run and report where GPU time goes (MoE, attention, GEMM, ...).
 
-  python profile_run.py                       # 16 frames x 5 prompts, fp8
+  python profile_run.py                       # 16 frames x 5 prompts, bf16
   python profile_run.py --variant int8
   python profile_run.py --analyze-only        # re-summarize the latest trace
 

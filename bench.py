@@ -23,12 +23,18 @@ Pair order (M1 only; M2-M4 always keep an image's questions together):
 Requests carry the image inline as base64 JPEG (never a file path). Base64 payloads (online) and
 decoded images (M4) are prepared before the clock starts, within --decode-gb.
 
+Online methods (M1-M3) send from --workers client processes (default 25) so the client is never the
+limit; --concurrency is the total in flight, split across them. M1 deals the global pair order out
+round-robin (pair k to worker k mod N), M2-M3 deal images round-robin, so all workers advance through
+the order together and reuse distances are kept. Workers report every answer to this process, which
+counts them and times the run.
+
   python bench.py run  --method M1 --order interleave:512 --images 5000   (online: python serve.py first)
   python bench.py run  --method M4 --images 5000
   python bench.py full --method M2b             (all images, resumable, answers saved)
 Results are appended to results/results.jsonl; sweep.py runs every method and order.
 """
-import argparse, asyncio, base64, csv, json, os, random, re, resource, threading, time, urllib.request
+import argparse, asyncio, base64, csv, json, multiprocessing as mp, os, queue, random, re, resource, threading, time, urllib.request
 import config as C
 from engine import WANT, warmup_image
 
@@ -36,7 +42,8 @@ ONLINE = ("M1", "M2", "M2b", "M3")
 METHODS = ONLINE + ("M4",)
 RESULTS = "results"
 N_Q = len(C.PROMPTS)
-DEFAULT_ORDERS = ["grouped", "interleave:64", "interleave:512", "interleave:2048", "shuffled"]
+# around the ~220-image cache of the 4B model on a 48 GB card (BF16 KV): two well inside it, one past it
+DEFAULT_ORDERS = ["grouped", "interleave:32", "interleave:128", "interleave:512", "shuffled"]
 
 
 # ---------------- images and pair order ----------------
@@ -108,12 +115,14 @@ class Tracker:
         self.ok_pairs, self.out_tok, self.errors, self.json_bad = 0, 0, 0, 0
         self.progress_every, self.last_report, self.window_pairs = progress_every, time.perf_counter(), 0
 
-    def start(self, key, row):
+    def start(self, key, row, t=None):
+        t = time.perf_counter() if t is None else t
         if key not in self.jobs:
-            self.jobs[key] = {"row": row, "t": time.perf_counter(), "left": self.n_parts,
-                              "ans": [None] * self.n_parts}
+            self.jobs[key] = {"row": row, "t": t, "left": self.n_parts, "ans": [None] * self.n_parts}
+        else:  # M1: an image's pairs may come from several workers; its job starts at the first
+            self.jobs[key]["t"] = min(self.jobs[key]["t"], t)
 
-    def part(self, key, i, text, toks, err=False):
+    def part(self, key, i, text, toks, err=False, t=None):
         f = self.jobs.get(key)
         if f is None:
             return
@@ -125,7 +134,7 @@ class Tracker:
             self.ok_pairs += n; self.window_pairs += n
         f["left"] -= 1
         if f["left"] == 0:
-            self.lat.append(time.perf_counter() - f["t"])
+            self.lat.append((time.perf_counter() if t is None else t) - f["t"])
             del self.jobs[key]
             if self.is_json and parse_json(text) is None:
                 self.json_bad += 1
@@ -333,6 +342,121 @@ async def online_warmup(a, model):
     await client.aclose()
 
 
+class _Reporter:
+    """Stands in for the Tracker inside a client worker: sends each event, with its time and the
+    image's index in the whole run, to the main process."""
+    def __init__(self, q, gidx, n_parts):
+        self.q, self.g, self.n_parts = q, gidx, n_parts
+
+    def start(self, i, row):
+        self.q.put(("s", self.g[i], time.perf_counter()))
+
+    def part(self, i, qi, text, toks, err=False):
+        self.q.put(("p", self.g[i], qi, text, toks, err, time.perf_counter()))
+
+
+def _online_worker(wid, a, method, rows, gidx, pairs, uses, budget_gb, n_parts, model, q, go, parent):
+    """One client process: prepare its images, wait for the start signal, send its share of requests."""
+    def watchdog():  # the main process died (e.g. SIGKILL): stop sending to the server
+        while True:
+            time.sleep(2)
+            if os.getppid() != parent:
+                os._exit(1)
+    threading.Thread(target=watchdog, daemon=True).start()
+    pre = None
+    try:
+        pre = Predecoder([r["path"] for r in rows], image_payload, budget_gb, uses=uses, size=len,
+                         workers=2, quiet=True)
+        n_ready = pre.wait_ready()
+        q.put(("ready", wid, n_ready))
+        go.wait()
+        asyncio.run(run_online(a, method, rows, pre, _Reporter(q, gidx, n_parts), model, pairs))
+        q.put(("done", wid, pre.stats(n_ready)))
+    except BaseException as e:
+        q.put(("fail", wid, repr(e)[:300]))
+        raise
+    finally:
+        if pre:
+            pre.close()
+
+
+def run_online_workers(a, method, rows, tracker, model, pairs=None):
+    """Spread one online run over --workers client processes. Returns (wall, prep stats, metrics
+    before the start). --concurrency stays the total in flight."""
+    n = max(1, min(a.workers, a.concurrency))
+    if pairs is not None:  # M1: pair k -> worker k mod n keeps the global order
+        shards = [pairs[w::n] for w in range(n)]
+    else:  # M2-M3: image i -> worker i mod n
+        shards = [[(i, None) for i in range(w, len(rows), n)] for w in range(n)]
+    ctx = mp.get_context("spawn")
+    q, go = ctx.Queue(), ctx.Event()
+    procs = []
+    base, extra = divmod(a.concurrency, n)
+    for w, shard in enumerate(shards):
+        gidx = list(dict.fromkeys(i for i, _ in shard))  # this worker's images, in first-use order
+        loc = {g: k for k, g in enumerate(gidx)}
+        uses = [0] * len(gidx)
+        for i, _ in shard:
+            uses[loc[i]] += 1
+        wa = argparse.Namespace(**vars(a)); wa.concurrency = base + (w < extra)
+        local_pairs = [(loc[i], qi) for i, qi in shard] if pairs is not None else None
+        p = ctx.Process(target=_online_worker, daemon=True,
+                        args=(w, wa, method, [rows[g] for g in gidx], gidx, local_pairs,
+                              uses if pairs is not None else 1, a.decode_gb / n, tracker.n_parts,
+                              model, q, go, os.getpid()))
+        procs.append(p)
+
+    def get():
+        while True:
+            try:
+                return q.get(timeout=2)
+            except queue.Empty:
+                dead = [p.exitcode for p in procs if p.exitcode not in (None, 0)]
+                if dead:
+                    raise RuntimeError(f"a client worker exited with code {dead[0]}")
+
+    try:
+        for p in procs:
+            p.start()
+        ready, n_ready = 0, 0
+        t_prep = time.perf_counter()
+        while ready < n:
+            m = get()
+            if m[0] == "fail":
+                raise RuntimeError(f"client worker {m[1]} failed: {m[2]}")
+            ready += 1; n_ready += m[2]
+        print(f"  {n} client workers ({a.concurrency} requests in flight in total) prepared {n_ready:,} "
+              f"image payloads in {time.perf_counter() - t_prep:.1f}s before the start", flush=True)
+        before = server_metrics(a.url)
+        start = t_end = time.perf_counter()
+        go.set()
+        done, stats = 0, []
+        while done < n:
+            m = get()
+            if m[0] == "s":
+                tracker.start(m[1], rows[m[1]], m[2])
+            elif m[0] == "p":
+                tracker.part(m[1], m[2], m[3], m[4], m[5], m[6])
+                t_end = max(t_end, m[6])
+            elif m[0] == "done":
+                done += 1; stats.append(m[2])
+            elif m[0] == "fail":
+                raise RuntimeError(f"client worker {m[1]} failed: {m[2]}")
+        for p in procs:
+            p.join(30)
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(10)
+    prep = {"prepared_before_start": sum(s["prepared_before_start"] for s in stats),
+            "late_prepared": sum(s["late_prepared"] for s in stats),
+            "prepare_buffer_peak_gb": round(sum(s["prepare_buffer_peak_gb"] for s in stats), 1),
+            "client_workers": n}
+    return t_end - start, prep, before
+
+
 # ---------------- preparing images before the clock starts ----------------
 class Predecoder:
     """Prepares a run's images on background threads before the timed run: decoded images (M4) or
@@ -341,10 +465,11 @@ class Predecoder:
     otherwise the buffer is filled to the budget and the threads keep working ahead during the run.
     An image not ready in time is prepared on the spot and counted as late."""
     def __init__(self, paths, load, budget_gb, order=None, uses=1, workers=8,
-                 size=lambda img: img.width * img.height * 4):  # Pillow keeps RGB as 4 bytes/pixel
+                 size=lambda img: img.width * img.height * 4, quiet=False):  # Pillow: RGB is 4 bytes/pixel
         self.paths, self.load, self.budget, self.size = paths, load, budget_gb * 1e9, size
+        self.quiet = quiet
         self.order = order if order is not None else list(range(len(paths)))
-        self.left = {i: uses for i in self.order}
+        self.left = {i: uses if isinstance(uses, int) else uses[i] for i in self.order}  # uses: int or per image
         self.imgs, self.used, self.next, self.late, self.peak, self.failed = {}, 0, 0, 0, 0, 0
         self.stop = False
         self.cv = threading.Condition()
@@ -388,8 +513,9 @@ class Predecoder:
                 self.cv.wait(1)
             n, gb = len(self.imgs), self.used / 1e9
         note = "" if n == len(self.order) else "; the rest is prepared during the run (budget --decode-gb)"
-        print(f"  prepared {n:,} of {len(self.order):,} images ({gb:.1f} GB) in "
-              f"{time.perf_counter() - t0:.1f}s before the start{note}", flush=True)
+        if not self.quiet:
+            print(f"  prepared {n:,} of {len(self.order):,} images ({gb:.1f} GB) in "
+                  f"{time.perf_counter() - t0:.1f}s before the start{note}", flush=True)
         return n
 
     def ready(self, i):
@@ -521,22 +647,13 @@ def run_once(a, method, rows, worker=None, sink=None):
     tracker = Tracker(n_parts, sink, method == "M3", a.progress)
     model = C.model_path(a.variant)
     print(f"{method} order={order}: {len(rows):,} images ({len(rows) * N_Q:,} pairs), "
-          f"concurrency {a.concurrency}", flush=True)
+          f"concurrency {a.concurrency}" + (f", {a.workers} client workers" if method in ONLINE else ""), flush=True)
     if method in ONLINE:
         wait_server_idle(a.url)
         asyncio.run(online_warmup(a, model))
         pairs = pair_order(len(rows), order, a.seed) if method == "M1" else None
-        first_use = list(dict.fromkeys(i for i, _ in pairs)) if pairs else None
-        pre = Predecoder([r["path"] for r in rows], image_payload, a.decode_gb,
-                         order=first_use, uses=N_Q if pairs else 1, size=len)
-        try:
-            n_ready = pre.wait_ready()
-            before = server_metrics(a.url)
-            wall = asyncio.run(run_online(a, method, rows, pre, tracker, model, pairs))
-            after = server_metrics(a.url)
-        finally:
-            pre.close()
-        prep = pre.stats(n_ready)
+        wall, prep, before = run_online_workers(a, method, rows, tracker, model, pairs)
+        after = server_metrics(a.url)
     else:
         before = worker.metrics()
         wall = worker.run(a, rows, tracker)
@@ -602,6 +719,8 @@ def add_args(ap, sweep=False):
                     help="RAM for images prepared before the run: M4 decoded (~3.7 GB per 1,000 at 1280x720), "
                          "online base64 (~0.3 GB per 1,000)")
     ap.add_argument("--url", default="http://localhost:8000/v1")
+    ap.add_argument("--workers", type=int, default=25,
+                    help="online methods: client processes sending requests; --concurrency is split across them")
     ap.add_argument("--progress", type=float, default=60, help="progress line every N s")
     ap.add_argument("--tag", default="")
 

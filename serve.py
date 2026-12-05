@@ -1,6 +1,6 @@
 """Start the vLLM server with exactly the settings the benchmark uses (from config.py).
 
-  python serve.py                                   # fp8
+  python serve.py                                   # bf16
   python serve.py --variant int8 --set async_scheduling=true
   python serve.py --print                           # show the command only
 """
