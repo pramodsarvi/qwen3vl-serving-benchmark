@@ -16,7 +16,7 @@ runs = [r for r in rows if r.get("kind") == "run" and r["tag"] == tag]
 if not runs:
     sys.exit(f"no sweep results for tag {tag}")
 
-NAMES = {"M1": "independent pairs", "M2": "5 calls at once", "M2b": "prime then fan out",
+NAMES = {"M1": "independent pairs", "M2": "all calls at once", "M2b": "prime then fan out",
          "M3": "one combined call", "M4": "in-process, grouped"}
 METHOD_ORDER = ["M1", "M2", "M2b", "M3", "M4"]
 fmt = lambda v, f="{}": "-" if v is None else f.format(v)
@@ -34,7 +34,7 @@ variants = sorted({r["variant"] for r in runs})
 vtag = (lambda r: f" [{r['variant']}]") if len(variants) > 1 else (lambda r: "")
 lines = [f"# Cache throughput comparison: {tag}", "",
          f"Variant `{'`, `'.join(variants)}`, overrides `{r0['overrides'] or 'none'}`, {r0['images']:,} images "
-         f"({r0['images'] * 5:,} pairs) per run, saturated (no latency budget).", "",
+         f"({r0['images'] * r0.get('questions', 5):,} pairs) per run, saturated (no latency budget).", "",
          "| Method | Pair order | In flight | Pairs/s | Images/s | Cache hit rate | Prefill tokens / image | "
          "Output tokens / image | Job p95 (s) | Errors | Late prepared |",
          "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -45,9 +45,9 @@ for r in runs:
                  f"{fmt(r.get('job_latency_p95_s'))} | {r['errors']} | {fmt(r.get('late_prepared'))} |")
 lines += ["", f"Best: **{best['method']}**{vtag(best)} ({best['order']}, {best['concurrency']} in flight) at "
           f"{best['pairs_per_s']:.1f} pairs/s = {best['images_per_s']:.2f} images/s.", "",
-          "Prefill tokens per image: about one image + 5 questions means the image was computed once; "
+          "Prefill tokens per image: about one image + its questions means the image was computed once; "
           "higher means it was evicted and computed again. Compare output tokens per image before comparing "
-          "speed (M3 answers all 5 questions in one JSON). Late prepared > 0: image preparation happened "
+          "speed (M3 answers all questions in one JSON). Late prepared > 0: image preparation happened "
           "inside the timed run (raise --decode-gb)."]
 
 text = "\n".join(lines)

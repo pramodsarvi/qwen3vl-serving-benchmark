@@ -2,7 +2,7 @@
 
   python eval_quality.py fire                  # fire/smoke prompt on data/quality (fire, smoke, none)
   python eval_quality.py fire --combined       # same, but read q3 from the combined JSON answer (M3)
-  python eval_quality.py combined --frames 200 # combined JSON (M3) vs 5 separate answers
+  python eval_quality.py combined --frames 200 # combined JSON (M3) vs 10 separate answers
   add --variant int8 / --set max_pixels-style overrides to check a tuning step
 Reports go to results/quality-*.md.
 """

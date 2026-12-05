@@ -12,9 +12,8 @@ command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; e
 uv venv .venv --python 3.12 --allow-existing
 source .venv/bin/activate
 
-# Qwen3-VL needs a recent vLLM (0.11+).
-# Pin the version once it works (e.g. vllm==X.Y.Z) so later runs are comparable.
-uv pip install "vllm>=0.11" openai httpx pillow numpy matplotlib
+# Pinned to the version tested on the GPU, so later runs are comparable.
+uv pip install "vllm==0.34.0" openai httpx pillow numpy matplotlib pyarrow
 
 mkdir -p results
 python - <<'EOF' | tee results/env.txt

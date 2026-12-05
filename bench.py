@@ -1,21 +1,21 @@
 """Maximum throughput of vLLM's image prefix cache, per serving method.
 
-No cameras and no latency budget: a job is one image with its 5 questions (100K images = 500K
+No cameras and no latency budget: a job is one image with its 10 questions (100K images = 1M
 image-question pairs). A run submits N images that no earlier run of the process used, as fast as
 vLLM accepts them, keeping --concurrency requests in flight, and measures pairs/s and how often
 an image's prefill was reused from the prefix cache. Only the shared system prompt stays cached
 from before the run, so image prefills are the cached content that is kept or evicted.
 
-Methods (how a job's 5 questions reach vLLM):
-  M1   5 independent pair requests; the order of all pairs is set by --order   (online server)
-  M2   a job's 5 requests sent at the same moment                              (online server)
-  M2b  question 1, then the other 4 once its first token arrives               (online server)
-  M3   1 combined request, all 5 answers as JSON                               (online server)
-  M4   in-process engine, jobs in image order: question 1 first, the other 4
+Methods (how a job's 10 questions reach vLLM):
+  M1   10 independent pair requests; the order of all pairs is set by --order   (online server)
+  M2   a job's 10 requests sent at the same moment                              (online server)
+  M2b  question 1, then the other 9 once its first token arrives               (online server)
+  M3   1 combined request, all 10 answers as JSON                               (online server)
+  M4   in-process engine, jobs in image order: question 1 first, the other 9
        after its prefill (an organised schedule)                               (offline engine)
 
 Pair order (M1 only; M2-M4 always keep an image's questions together):
-  grouped        img1 q1..q5, img2 q1..q5, ...
+  grouped        img1 q1..q10, img2 q1..q10, ...
   interleave:D   q1 for D images, then q2 for the same D images, ...: an image is needed again
                  after about D other pairs
   shuffled       all pairs in random order (no planned reuse)
@@ -129,7 +129,7 @@ class Tracker:
         f["ans"][i] = text
         self.out_tok += toks
         self.errors += bool(err)
-        if not err:  # M3 answers all 5 questions in one request
+        if not err:  # M3 answers all questions in one request
             n = N_Q if self.n_parts == 1 else 1
             self.ok_pairs += n; self.window_pairs += n
         f["left"] -= 1
@@ -326,7 +326,7 @@ async def run_online(a, method, rows, pre, tracker, model, pairs=None):
                 primed = asyncio.Event()
                 await submit(i, 0, img, primed.set)
                 spawn(fan_out(i, img, primed))
-            else:  # M2: 5 requests at once; M3: 1 combined request
+            else:  # M2: all requests at once; M3: 1 combined request
                 for qi in range(tracker.n_parts):
                     await submit(i, qi, img)
     while tasks:
@@ -575,7 +575,7 @@ class M4Worker:
 
     def run(self, a, rows, tracker):
         """Jobs in image order; keeps --concurrency requests in the engine (counting fan-outs still
-        to come). Question 1 first; questions 2-5 once question 1 has its first output (its
+        to come). Question 1 first; questions 2-10 once question 1 has its first output (its
         prefill, and so the image, is in the prefix cache by then)."""
         live, primed = set(), {}
         pre = Predecoder([r["path"] for r in rows], self.load, a.decode_gb)
@@ -663,7 +663,7 @@ def run_once(a, method, rows, worker=None, sink=None):
     d = {k: after.get(k, 0) - before.get(k, 0) for k in WANT}
     done = len(tracker.lat)
     rec = {"kind": "run", "tag": a.tag, "method": method, "order": order, "variant": a.variant,
-           "overrides": a.overrides, "concurrency": a.concurrency, "images": len(rows), "images_done": done,
+           "overrides": a.overrides, "concurrency": a.concurrency, "images": len(rows), "images_done": done, "questions": N_Q,
            "wall_s": round(wall, 1),
            "pairs_per_s": round(tracker.ok_pairs / wall, 2) if wall else 0,
            "images_per_s": round(tracker.ok_pairs / N_Q / wall, 2) if wall else 0,
@@ -714,7 +714,7 @@ def add_args(ap, sweep=False):
     ap.add_argument("--variant", choices=list(C.VARIANTS), default=C.DEFAULT_VARIANT)
     ap.add_argument("--set", action="append", default=[], help="engine override key=value (M4; online: give to serve.py)")
     ap.add_argument("--seed", type=int, default=0, help="shuffled order seed")
-    ap.add_argument("--no-prime", action="store_true", help="M4: add all 5 questions at once")
+    ap.add_argument("--no-prime", action="store_true", help="M4: add all questions at once")
     ap.add_argument("--decode-gb", type=float, default=32,
                     help="RAM for images prepared before the run: M4 decoded (~3.7 GB per 1,000 at 1280x720), "
                          "online base64 (~0.3 GB per 1,000)")

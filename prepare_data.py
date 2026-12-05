@@ -11,7 +11,7 @@ Benchmark set (each --source is NAME:KIND:PATH:COUNT):
   KIND video   folder of videos; each video = one camera; COUNT frames spread evenly over all
                videos and evenly in time within each (ffmpeg, in parallel)
   KIND frames  folder of sequences (one sub-folder of images per camera, e.g. UA-DETRAC)
-  KIND images  folder of unrelated images; grouped into pseudo-cameras of 50
+  KIND images  folder of unrelated images, COUNT picked evenly; grouped into pseudo-cameras of 50
   --coco       quick stand-in: COCO test2017 as KIND images (downloads ~6 GB)
 
 Quality set (folder with sub-folders fire/, smoke/, none/ that you fill from the datasets):
@@ -67,7 +67,7 @@ def video_job(args):
     shutil.rmtree(out_dir, ignore_errors=True)  # stale frames from an earlier run would be picked up
     os.makedirs(out_dir, exist_ok=True)
     step = dur / n
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video,
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-threads", "2", "-i", video, "-threads", "2",
                     "-vf", f"fps=1/{step:.4f},scale='min({MAX_SIDE},iw)':-2", "-frames:v", str(n),
                     "-q:v", "3", f"{out_dir}/%06d.jpg"], check=False)
     got = sorted(glob.glob(f"{out_dir}/*.jpg"))
@@ -107,7 +107,9 @@ def prepare_source(name, kind, path, count, pool):
             if r:
                 rows.append((r[0], name, os.path.relpath(os.path.dirname(j[1]), OUT), r[1]))
     elif kind == "images":
-        imgs = files(path, IMAGE_EXT)[:count]
+        imgs = files(path, IMAGE_EXT)
+        if count < len(imgs):  # evenly over the sorted list, so every sub-collection is represented
+            imgs = [imgs[i * len(imgs) // count] for i in range(count)]
         jobs = [(p, f"{OUT}/{name}/cam{i // 50:05d}/{i:07d}.jpg", i % 50) for i, p in enumerate(imgs)]
         for r, j in zip(pool.map(copy_job, jobs, chunksize=64), jobs):
             if r:

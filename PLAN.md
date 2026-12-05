@@ -65,25 +65,31 @@ together, so the order of jobs does not change their reuse.
 
 ### Phase 0 — Environment (~30–45 min)
 - [x] Script: `setup.sh` (venv, vLLM, ffmpeg, FP8 weights, versions to `results/env.txt`)
-- [ ] Run `./setup.sh` (add `--with-int8` for Phase 3), then pin the vLLM version that works.
-- [ ] Smoke test: `python serve.py`, one request.
+- [x] Run `./setup.sh` (add `--with-int8` for Phase 3), then pin the vLLM version that works.
+      Pinned vllm==0.34.0 (torch 2.14.0+cu130). GPU is an RTX 6000 Ada (sm_89), not an A6000.
+- [x] Smoke test: `python serve.py`, one request. Server ready in ~110 s, KV cache 240,128 tokens
+      (33 GB); 10 questions on one VIRAT frame answered, image reused from the prefix cache;
+      bench.py's /metrics names all present in 0.34.
 
 ### Phase 1 — Data (~2–4 h, mostly downloads)
 Downloads are manual (each dataset has its own agreement page). Licences are research /
 non-commercial: fine for internal benchmarking, check before commercial use.
 - [x] Script: `prepare_data.py` (multi-source quotas, ffmpeg sampling, parallel resize ≤ 1280 px,
       `data/manifest.csv`, fire quality set). Tested on synthetic sources.
-- [ ] Benchmark set, 100K images (still frames extracted from the videos and sequences):
+- [x] Benchmark set, 100K images (still frames extracted from the videos and sequences):
 ```bash
 python prepare_data.py \
   --source virat:video:/data/VIRAT/videos_original:45000 \
   --source detrac:frames:/data/UA-DETRAC/Insight-MVT_Annotation_Train:45000 \
-  --source ucf_fire:video:/data/UCF-Crime/Arson:2500 \
-  --source ucf_expl:video:/data/UCF-Crime/Explosion:2500 \
-  --source dfire:images:/data/D-Fire/train/images:5000
+  --source dfire:images:/data/D-Fire/train/images:10000
 ```
-- [ ] Fire quality set, ~500 images in `fire/ smoke/ none/` (incl. look-alikes):
+  UCF-Crime dropped (320x240 frames, ~80 image tokens each); D-Fire takes its 5,000 fire frames.
+  Sources: VIRAT from Kitware; UA-DETRAC (`abhineet123/ua_detrac`), D-Fire (`badsaarow/d-fire`)
+  from Hugging Face mirrors. Profile: VIRAT 8.6 h / 11 scenes, UA-DETRAC 56 min, so frames are
+  close together in time (near-duplicates; fine for throughput, not for variety).
+- [x] Fire quality set, ~500 images in `fire/ smoke/ none/` (incl. look-alikes):
       `python prepare_data.py --quality /data/fire_quality`
+      Built from D-Fire **test** (benchmark uses train): 150 fire, 150 smoke only, 200 none.
 
 ### Phase 2 — Baseline profile (optional, ~15 min)
 Kernels are used as vLLM ships them: no kernel tuning.

@@ -76,17 +76,25 @@ def serve_cmd(model, overrides=None, port=8000):
 # the shared prefix that the cache reuses. Anything that varies per camera goes AFTER the image.
 SYSTEM_PROMPT = "You analyse frames from security cameras. Answer briefly and factually."
 
-PROMPTS = [  # placeholders until the real 5 prompts are known
+PROMPTS = [  # 10 questions per image (more image-question pairs per image computed)
     "Describe the scene in one or two sentences.",
     "How many people and how many vehicles are visible? Answer as: people=N, vehicles=N.",
     "Is there visible fire or smoke? Answer yes or no, then where.",
+    "Is every visible person wearing a safety helmet (hard hat)? Answer yes, no, or no people; "
+    "if no, say how many are not.",
+    "Is every visible person wearing a high-visibility safety vest? Answer yes, no, or no people; "
+    "if no, say how many are not.",
+    "Is anyone missing other protective equipment such as gloves, safety glasses or a mask? "
+    "Answer yes, no, or no people, then what.",
     "Is anyone doing something unusual or suspicious? Answer yes or no, then why.",
+    "Is any person lying on the ground or appearing fallen or injured? Answer yes or no, then where.",
     "Is any text, sign or license plate readable? If so, transcribe it; otherwise answer none.",
+    "Is it day or night, and what are the weather and lighting conditions? Answer in one short sentence.",
 ]
 FIRE_PROMPT = 2  # index of the fire/smoke question, used by eval_quality.py
 
-MAX_TOKENS_SEPARATE = 64    # per question (M1, M2, M2b, M4)
-MAX_TOKENS_COMBINED = 320   # all 5 answers in one JSON (M3)
+MAX_TOKENS_SEPARATE = 512   # per question (M1, M2, M2b, M4)
+MAX_TOKENS_COMBINED = MAX_TOKENS_SEPARATE * len(PROMPTS)  # all answers in one JSON (M3); 5120 for 10
 
 COMBINED_PROMPT = (
     "Answer each question about the image briefly. Respond with only a JSON object with keys "

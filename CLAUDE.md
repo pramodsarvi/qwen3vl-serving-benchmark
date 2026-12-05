@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A benchmark harness (plain Python scripts, no package, no test suite) that measures which serving method answers the most image–question pairs per second through Qwen3-VL-4B on one RTX A6000 (48 GB, Ampere), by computing each image once and reusing it via vLLM's prefix cache. It is a saturation throughput experiment: a job is one image + 5 questions, the GPU is kept full, and there is no latency budget and no camera/arrival model. `PLAN.md` is the source of truth for phases, commands and open questions; tick its checkboxes as phases complete.
+A benchmark harness (plain Python scripts, no package, no test suite) that measures which serving method answers the most image–question pairs per second through Qwen3-VL-4B on one RTX A6000 (48 GB, Ampere), by computing each image once and reusing it via vLLM's prefix cache. It is a saturation throughput experiment: a job is one image + 5 questions, the GPU is kept full, and there is no latency budget and no camera/arrival model. `PLAN.md` is the source of truth for phases, commands and open questions; tick its checkboxes as phases complete. `WRITEUP.md` states the hypothesis and expected numbers (estimates, not measurements); `README.md` has the M1–M4 method table.
 
 Status: scripts tested only against a mock server on a Mac; never run with real vLLM. Expect small fixes for the installed vLLM version on first GPU run (engine API, metric names, CLI flags). The mock server is not in the repo.
 
@@ -12,6 +12,8 @@ Status: scripts tested only against a mock server on a Mac; never run with real 
 
 ```bash
 ./setup.sh [--with-int8]                      # uv venv in .venv, vLLM, weights, results/env.txt
+python prepare_data.py --source NAME:KIND:PATH:COUNT ... [--coco N]  # data/images + data/manifest.csv (see its docstring/PLAN.md)
+python prepare_data.py --quality /data/fire_quality                 # fire/smoke/none quality set for eval_quality.py
 python serve.py [--variant bf16|int8|fp8] [--set k=v] [--print]   # vLLM server; --print shows the command only
 python bench.py run --method M1 --order interleave:512 --images 5000  # one run (online methods need serve.py)
 python bench.py run --method M4 --images 5000                      # offline in-process engine, no server
