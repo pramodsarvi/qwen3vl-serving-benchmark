@@ -271,6 +271,8 @@ async def run_online(a, method, rows, pre, tracker, model, pairs=None):
     """Saturation: submit as fast as --concurrency request slots free up."""
     client = make_client(900)
     sem = asyncio.Semaphore(a.concurrency)
+    if method == "M2b" and a.concurrency < N_Q:
+        raise SystemExit(f"M2b needs at least {N_Q} request slots per client worker (has {a.concurrency})")
     tasks = set()
 
     def spawn(coro):
@@ -301,15 +303,16 @@ async def run_online(a, method, rows, pre, tracker, model, pairs=None):
         finally:
             sem.release()
 
-    async def submit(i, qi, img, on_first=None):
-        await sem.acquire()
+    async def submit(i, qi, img, on_first=None, reserved=False):
+        if not reserved:
+            await sem.acquire()
         tracker.start(i, rows[i])
         spawn(request(i, qi, img, on_first))
 
     async def fan_out(i, img, primed):
         await primed.wait()
         for qi in range(1, N_Q):
-            await submit(i, qi, img)
+            await submit(i, qi, img, reserved=True)  # slots reserved when question 1 was sent
 
     start = time.perf_counter()
     if method == "M1":
@@ -323,6 +326,10 @@ async def run_online(a, method, rows, pre, tracker, model, pairs=None):
             if img is None:
                 continue
             if method == "M2b":
+                # Reserve the slots of the other questions before starting a new image (as M4 does), so
+                # new images cannot crowd out fan-outs and push primed images out of the prefix cache.
+                for _ in range(N_Q - 1):
+                    await sem.acquire()
                 primed = asyncio.Event()
                 await submit(i, 0, img, primed.set)
                 spawn(fan_out(i, img, primed))

@@ -17,14 +17,16 @@ if not runs:
     sys.exit(f"no sweep results for tag {tag}")
 
 NAMES = {"M1": "independent pairs", "M2": "all calls at once", "M2b": "prime then fan out",
-         "M3": "one combined call", "M4": "in-process, grouped"}
-METHOD_ORDER = ["M1", "M2", "M2b", "M3", "M4"]
+         "M3": "one combined call", "M4": "in-process, grouped", "SVC": "job service worker"}
+METHOD_ORDER = ["M1", "M2", "M2b", "M3", "M4", "SVC"]
 fmt = lambda v, f="{}": "-" if v is None else f.format(v)
 pct = lambda v: "-" if v is None else f"{round(v * 100)}%"
 
 
 def order_key(o):  # grouped, interleave:64, ..., shuffled
-    return (0, 0) if o == "grouped" else (2, 0) if o == "shuffled" else (1, int(o.split(":")[1]))
+    if o.startswith("interleave:"):
+        return (1, int(o.split(":")[1]))
+    return {"grouped": (0, 0), "shuffled": (2, 0)}.get(o, (3, 0))  # "api": the job service
 
 
 runs.sort(key=lambda r: (METHOD_ORDER.index(r["method"]), order_key(r["order"]), r["concurrency"], r["variant"]))
