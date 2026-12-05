@@ -4,8 +4,9 @@
 Find the serving method that answers the most image–question pairs per second on one
 NVIDIA RTX PRO 6000 (96 GB) by computing each image **once** and reusing it from vLLM's prefix
 cache for all 5 of its questions. This is a throughput experiment: images are submitted as jobs
-(one image + 5 questions), the GPU is kept saturated, and there is no latency budget. Then tune
-the winner's kernels (MoE, dense GEMM) and weight format (FP8 vs INT8).
+(one image + 5 questions), the GPU is kept saturated, and there is no latency budget. vLLM runs
+with its out-of-the-box kernels (no MoE or GEMM kernel tuning); the weight format (FP8 vs INT8)
+and engine settings are compared.
 
 **Deliverable:** a measured comparison of the serving methods (pairs/s, cache hit rate, prefill
 tokens per image), how cache reuse falls as an image's questions are spread apart, and the
@@ -81,23 +82,11 @@ python prepare_data.py \
 - [ ] Fire quality set, ~500 images in `fire/ smoke/ none/` (incl. look-alikes):
       `python prepare_data.py --quality /data/fire_quality`
 
-### Phase 2 — Profile and kernel tuning (~1.5–3 h)
-The fused-MoE kernels do most of the compute (128 experts, ~3B active). vLLM picks their tile
-sizes from per-GPU config files; a new GPU like the PRO 6000 usually has none, so vLLM falls
-back to generic settings and logs "Using default MoE config". The dense FP8 layers (attention
-projections) may use a Triton block-FP8 kernel with the same kind of per-GPU configs
-("Using default W8A8 Block FP8 kernel config"), or another backend that needs no tuning.
-- [x] Scripts: `profile_run.py` (GPU time by category), `tune_moe.sh`, `tune_gemm.sh`.
-- [ ] Baseline: `python profile_run.py` → note the MoE and Dense GEMM shares.
-- [ ] Tune FP8 MoE: `./tune_moe.sh` → `moe_configs/E=128,N=768,device_name=...,dtype=fp8_w8a8...json`
-      (searches tile sizes for batch sizes 1–16384; ~30–90 min; GPU otherwise idle).
-- [ ] Dense GEMM: only if the server log has "Using default W8A8 Block FP8 kernel config" and
-      Dense GEMM is a meaningful share: `./tune_gemm.sh` (reads the FP8 layer shapes from the
-      checkpoint, tunes them, installs the configs into vLLM's own config folder).
-- [ ] Verify: the sweep records "MoE tuned" and "GEMM tuned" per method (n/a = kernel not used).
-- [ ] Re-profile; keep a tuned config only if the share / throughput improves.
-- [ ] After Phase 3: `VARIANT=int8 ./tune_moe.sh` (if this vLLM's tuner supports `int8_w8a8`;
-      the script says so if not).
+### Phase 2 — Baseline profile (optional, ~15 min)
+Kernels are used as vLLM ships them: no MoE or dense GEMM tuning. vLLM may log "Using default MoE
+config" on this GPU; that is expected and accepted.
+- [x] Script: `profile_run.py` (GPU time by category).
+- [ ] `python profile_run.py` → note where GPU time goes (MoE, attention, dense GEMM), for context.
 
 ### Phase 3 — INT8 quantization (~1–1.5 h)
 On Blackwell, INT8 and FP8 tensor cores have the same peak rate and FP8 usually keeps
@@ -108,8 +97,8 @@ result portable to GPUs without FP8 (e.g. Ampere).
 - [ ] `./setup.sh --with-int8`, then `.venv-quant/bin/python quantize_int8.py` (~70 GB CPU RAM, ~65 GB disk).
 - [ ] Check the script's "expert Linear layers found" line: 0 means experts stayed BF16 →
       upgrade llm-compressor / transformers first.
-- [ ] Tune its MoE kernels (Phase 2 last step), profile it (`--variant int8`).
-- [ ] Compare in Phase 5 (`--variant int8`) and in Phase 7 (quality).
+- [ ] Optionally profile it (`--variant int8`).
+- [ ] Compare in Phase 5b (5,000-image A/B) and in Phase 7 (quality).
 
 ### Phase 4 — Benchmark code
 - [x] Shared settings for server and offline engine (`config.py`, `serve.py`, `--set` overrides).
@@ -123,14 +112,24 @@ result portable to GPUs without FP8 (e.g. Ampere).
       concurrency level. `summarize.py`: table + chart.
 - [x] Tested on a Mac against a mock server. Not yet run with vLLM.
 
-### Phase 5 — Method comparison (~2–3 h, unattended)
-- [ ] `python sweep.py` (all methods, M1 in every order, FP8, tuned kernels) → `python summarize.py`
+### Phase 5 — Method comparison (~1.5–2.5 h, unattended)
+- [ ] `python sweep.py` (all methods, M1 in every order, FP8) → `python summarize.py`
 - [ ] Check saturation once: `python sweep.py --methods M2b --concurrency 256 512 1024`
       (throughput should level off; use the smallest level that reaches it).
-- [ ] `python sweep.py --variant int8` → compare with FP8.
 - [ ] Output: `results/compare-<tag>.md` / `.png`, raw `results/results.jsonl`.
 
-### Phase 6 — Tune the winner (~1–1.5 h)
+### Phase 5b — FP8 vs INT8 on a small subset (~20–30 min)
+INT8 is not expected to be faster, so it gets one small A/B instead of a full sweep: the winning
+method only, 5,000 images (25K pairs) per variant. Each sweep starts its image pool at the start of
+the manifest, so both variants see the same 5,000 images.
+```bash
+python sweep.py --methods <winner> --orders <winning order if M1> --images 5000 --variant fp8  --tag fp8-vs-int8
+python sweep.py --methods <winner> --orders <winning order if M1> --images 5000 --variant int8 --tag fp8-vs-int8
+python summarize.py fp8-vs-int8
+```
+- [ ] Run the A/B; keep INT8 only if it is faster and passes the Phase 7 quality check.
+
+### Phase 6 — Tune the winner's engine settings (~1–1.5 h)
 - [x] Script: `tune_grid.sh` (async scheduling, prefill chunk size, max sequences, image size
       cap, n-gram speculative decoding).
 - [ ] `METHOD=<winner> ./tune_grid.sh`; adopt settings that raise pairs/s.
@@ -157,19 +156,20 @@ result portable to GPUs without FP8 (e.g. Ampere).
 |---|---|---|
 | 0 Environment | 30–45 min | yes |
 | 1 Data | 2–4 h | start downloads, then unattended |
-| 2 Profile + MoE / GEMM tuning | 1.5–3 h | mostly unattended |
-| 3 INT8 quantization + its MoE tuning | 1–2 h | unattended |
-| 5 Method comparison (FP8 + INT8) | 3–5 h | unattended (overnight) |
+| 2 Baseline profile (optional) | ~15 min | unattended |
+| 3 INT8 quantization | ~1–1.5 h (CPU; can overlap Phase 1) | unattended |
+| 5 Method comparison (FP8) | 1.5–2.5 h | unattended |
+| 5b FP8 vs INT8, 5,000 images | 20–30 min | unattended |
 | 6 Tuning | 1–1.5 h | unattended |
 | 7 Quality checks | ~30 min | review results |
 | 8 Full run | ~1.5 h | unattended |
-| **Total** | **~11–17 h over 1–2 days** | |
+| **Total** | **~8–12 h over 1–2 days** | |
 
 ## 8. Success criteria
-- Each method's saturation throughput (pairs/s) is measured, for FP8 and INT8.
+- Each method's saturation throughput (pairs/s) is measured with FP8; the winner is compared
+  with INT8 on the same 5,000 images.
 - The winner computes the image ≈ once per job (prefill tokens per image ≈ one image + 5 questions).
 - M1's hit rate and throughput are measured from grouped to shuffled order.
-- MoE kernels run with tuned configs, and dense GEMMs tuned or confirmed not to need it.
 - Fire detection and false-alarm rates are reported for the chosen format and settings.
 - The full run holds throughput for 100K images without errors.
 
@@ -177,7 +177,6 @@ result portable to GPUs without FP8 (e.g. Ampere).
 | Risk | Mitigation |
 |---|---|
 | vLLM API differences (engine API, metrics, flags) | pin the version; fix on first run |
-| MoE tuner can't parse the VL config | `tune_moe.sh` retries with the text model (same MoE shapes) |
 | INT8 experts not quantized (fused expert tensors) | script counts expert layers and warns |
 | INT8 accuracy loss | Phase 7 checks; FP8 stays default |
 | Simultaneous prompts don't share the cache (M2) | M2b and M3 cover this |
@@ -195,7 +194,7 @@ result portable to GPUs without FP8 (e.g. Ampere).
 | `bench.py` | saturation runs of methods M1–M4 (M1 pair orders), or a full run |
 | `sweep.py`, `summarize.py` | every method and M1 order; comparison table and chart |
 | `prepare_data.py` | benchmark frames and fire quality set |
-| `profile_run.py`, `tune_moe.sh`, `tune_gemm.sh` | GPU time breakdown; MoE and block-FP8 GEMM kernel tuning |
+| `profile_run.py` | GPU time breakdown by category |
 | `quantize_int8.py` | INT8 W8A8 model |
 | `tune_grid.sh` | Phase 6 settings grid |
 | `eval_quality.py` | fire detection and M3 answer checks |

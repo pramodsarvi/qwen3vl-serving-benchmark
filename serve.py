@@ -17,5 +17,4 @@ a = ap.parse_args()
 cmd = C.serve_cmd(C.model_path(a.variant), C.parse_overrides(a.set), a.port)
 print(" ".join(cmd))
 if not a.print:
-    C.tuned_moe_env()
     os.execvp(cmd[0], cmd)

@@ -10,7 +10,7 @@ caches never carry over between methods. Within a method, every run uses images 
 run used, so only the shared system prompt is already cached when a run starts.
 Then: python summarize.py   (prints the comparison and writes results/compare-<tag>.md)
 """
-import argparse, json, math, os, signal, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, math, os, signal, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 import config as C
 import bench
 
@@ -48,27 +48,6 @@ def stop_server(proc):
     time.sleep(5)
 
 
-def gemm_tuned(log):
-    """Block-FP8 dense GEMM (Triton): False if vLLM used its default config, True if a tuned one,
-    "n/a" if the Triton kernel was not used (another backend, nothing to tune), None if unknown."""
-    try:
-        text = open(log, errors="ignore").read()
-    except OSError:
-        return None
-    if "Using default W8A8 Block FP8 kernel config" in text:
-        return False
-    return True if "for W8A8 Block FP8 kernel" in text else "n/a"
-
-
-def moe_tuned(log):
-    """None if unknown; False if vLLM said it is using its generic MoE config."""
-    try:
-        text = open(log, errors="ignore").read()
-    except OSError:
-        return None
-    return False if "Using default MoE config" in text else True
-
-
 def runs(a, method):
     """Runs inside the per-method process: every order (M1) x every concurrency, fresh images each."""
     pool = bench.FramePool(bench.read_manifest())
@@ -88,7 +67,6 @@ def run_method(a, method):
     server = None
     if method in bench.ONLINE:
         slog = f"{LOGS}/{a.tag}-{method}-server.log"
-        C.tuned_moe_env()
         try:  # a server left running would answer the health check and get benchmarked instead
             urllib.request.urlopen(a.url.rsplit("/v1", 1)[0] + "/health", timeout=3)
             sys.exit(f"a server is already running at {a.url}; stop it first (sweep starts its own)")
@@ -127,15 +105,6 @@ def run_method(a, method):
                 p.kill()
         if server:
             stop_server(server)
-    tuned, gemm = moe_tuned(slog), gemm_tuned(slog)
-    if tuned is False:
-        print(f"   note: {method} ran with vLLM's generic MoE config (run tune_moe.sh)")
-    if gemm is False:
-        print(f"   note: {method} ran with vLLM's generic block-FP8 GEMM config (see tune_gemm.sh)")
-    with open("results/results.jsonl", "a") as f:
-        f.write(json.dumps({"kind": "moe_check", "tag": a.tag, "method": method, "moe_tuned": tuned,
-                            "gemm_tuned": gemm}) + "\n")
-
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()

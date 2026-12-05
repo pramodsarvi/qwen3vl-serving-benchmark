@@ -49,8 +49,6 @@ def analyze():
     print("\nTop 15 kernels:")
     for name, t in sorted(by_kernel.items(), key=lambda x: -x[1])[:15]:
         print(f"  {100 * t / total:5.1f}%  {name[:110]}")
-    print("\nIf 'MoE' is large and vLLM logged 'Using default MoE config', run ./tune_moe.sh.")
-    print("If 'Dense GEMM' is large and vLLM logged 'Using default W8A8 Block FP8 kernel config', run ./tune_gemm.sh.")
 
 
 def run(a):

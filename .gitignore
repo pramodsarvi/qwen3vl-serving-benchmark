@@ -8,10 +8,5 @@ data/
 models/
 profiles/
 results/
-vllm-src*/
-
-# tuned kernel configs are GPU-specific; commit them deliberately if wanted
-moe_configs/
-gemm_configs/
 
 .DS_Store

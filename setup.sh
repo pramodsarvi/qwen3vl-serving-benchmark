@@ -14,7 +14,7 @@ source .venv/bin/activate
 
 # Recent vLLM wheels are built for CUDA 12.8+, which Blackwell (sm_120) needs.
 # Pin the version once it works (e.g. vllm==X.Y.Z) so later runs are comparable.
-uv pip install "vllm>=0.11" openai httpx pillow numpy matplotlib ray   # ray: MoE tuner (tune_moe.sh)
+uv pip install "vllm>=0.11" openai httpx pillow numpy matplotlib
 
 mkdir -p results
 python - <<'EOF' | tee results/env.txt

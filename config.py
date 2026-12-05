@@ -68,12 +68,6 @@ def serve_cmd(model, overrides=None, port=8000):
     return cmd
 
 
-def tuned_moe_env():
-    """Point vLLM at tuned fused-MoE configs from tune_moe.sh, if they exist."""
-    if os.path.isdir("moe_configs"):
-        os.environ["VLLM_TUNED_CONFIG_FOLDER"] = os.path.abspath("moe_configs")
-
-
 # ---------------- prompts ----------------
 # Layout of every call: [SYSTEM_PROMPT] [image] [question]. The system prompt and the image are
 # the shared prefix that the cache reuses. Anything that varies per camera goes AFTER the image.

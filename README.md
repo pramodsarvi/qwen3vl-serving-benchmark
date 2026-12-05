@@ -3,8 +3,8 @@
 Measures the serving method that answers the most image–question pairs per second on one
 NVIDIA RTX PRO 6000, by computing each image once and reusing it from vLLM's prefix cache for its
 5 questions. Throughput experiment: each job is one image + 5 questions, the GPU is kept
-saturated, there is no latency budget. Also covers MoE and dense GEMM kernel tuning and FP8 vs
-INT8 weights.
+saturated, there is no latency budget. Uses vLLM's kernels as shipped (no kernel tuning) and
+compares FP8 vs INT8 weights.
 
 The full plan, phases and commands are in [PLAN.md](PLAN.md).
 
@@ -23,7 +23,7 @@ Online requests carry the image as base64 JPEG.
 ```bash
 ./setup.sh                                   # add --with-int8 for INT8
 python prepare_data.py --source virat:video:/data/VIRAT/videos_original:45000 ...   # see PLAN.md
-python profile_run.py && ./tune_moe.sh       # profile, tune MoE kernels (./tune_gemm.sh if needed)
+python profile_run.py                        # optional: where GPU time goes
 python sweep.py && python summarize.py       # compare M1-M4
 ```
 

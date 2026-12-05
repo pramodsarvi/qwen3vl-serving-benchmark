@@ -4,7 +4,6 @@ import config as C
 
 
 def make_llm(model, overrides=None):
-    C.tuned_moe_env()
     from vllm import LLM
     return LLM(model=model, disable_log_stats=False, **C.engine_args(overrides))
 
