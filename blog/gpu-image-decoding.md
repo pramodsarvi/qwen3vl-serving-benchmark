@@ -25,7 +25,7 @@ JPEG bytes ─▶ decode ─▶ resize ─▶ normalise + patchify ─▶ vision
 
 By default only the last two run on the GPU. Everything before them runs on the CPU, inside the serving process. If the CPU stages are slower than the GPU stages, the GPU waits and more GPU does not help.
 
-**Does vLLM already decode on the GPU?** Not for images. In vLLM 0.34 every image, whether sent as base64, bytes or a URL, is opened and decoded with Pillow on the CPU (`vllm/multimodal/media/image.py`); there is no DALI or nvJPEG in that path. Video is different: vLLM ships GPU video decoders (PyNvVideoCodec, which uses the GPU's hardware video decoder, and DeepStream) alongside torchcodec and OpenCV. Two image-side escape hatches exist: `--mm-processor-device cuda` moves the image processor (not the decode) to the GPU, and vLLM accepts precomputed image embeddings, so an external GPU pipeline can decode and encode images itself and hand vLLM the result.
+**Does vLLM already decode on the GPU?** Not for images. In vLLM 0.34 every image, whether sent as base64, bytes or a URL, is opened and decoded with Pillow on the CPU (`vllm/multimodal/media/image.py`); there is no DALI or nvJPEG in that path. Video is different: vLLM ships GPU video decoders (PyNvVideoCodec, which uses the GPU's hardware video decoder, and DeepStream) alongside torchcodec and OpenCV. There is an option, `--mm-processor-device cuda`, to run the image processor (not the decode) on the GPU, but vLLM 0.34 refuses this when the same instance also runs the language model: we tried, and it stops at start-up because the processor's GPU memory would sit outside what the engine reserved for its KV cache. It is allowed only on encoder-only instances of a split encode/prefill/decode deployment. The open door is precomputed image embeddings: vLLM accepts them, so an external GPU pipeline can decode and encode images itself and hand vLLM the result.
 
 This post comes from a throughput benchmark of **Qwen3-VL-4B** on one **NVIDIA RTX 6000 Ada (48 GB)** with **vLLM 0.34**, answering ten questions about each security-camera frame. The companion post, *Push vs Pull*, covers the serving side. There the GPU topped out at about **55–65 answered questions per second, roughly 6 images/s**. Here we ask whether image handling could ever be the limit, and what the fastest way to do it is.
 
@@ -87,7 +87,7 @@ Three surprises:
 
 With one thread per process, the torchvision backend scales to about **400 images/s at 16 processes**. The PIL backend reaches only 116 images/s even at 32 processes. Beyond 16–32 processes our short test stopped scaling; the machine's memory bandwidth and the test's small per-process sample both play a part.
 
-On the GPU the processor takes **0.3 ms** per image. vLLM 0.34 can run it there with `--mm-processor-device cuda`, which applies to the torchvision ("fast") processor.
+On the GPU the processor takes **0.3 ms** per image. vLLM 0.34 has a `--mm-processor-device cuda` option for this, but vLLM 0.34 refuses this when the same instance also runs the language model: we tried, and it stops at start-up because the processor's GPU memory would sit outside what the engine reserved for its KV cache. It is allowed only on encoder-only instances of a split encode/prefill/decode deployment.
 
 ---
 
@@ -116,7 +116,7 @@ Compare the image rate the GPU can serve with what the CPU can prepare.
 
 **Our workload: 10 questions per image.** The GPU serves about 6 images/s, so it spends about 167 ms of compute per image. CPU preparation is 14.5 ms with the torchvision backend or about 90 ms with the default PIL backend. Either way it runs in parallel, needing **0.1–0.5 of a core**. GPU decoding would not have changed a single number in our benchmark.
 
-**Where it starts to matter.** The GPU's cost per image falls when there are fewer questions per image, a smaller model or a faster GPU. If images per second rise tenfold, to around 60/s, the default PIL processor needs about **5–6 cores** of preparation. If that work happens in one serving process, it can cap throughput on its own. The torchvision backend needs about one core; on the GPU it is nearly free. This scenario is an extrapolation, not something we measured, because fewer questions per image also changes cache reuse.
+**Where it starts to matter.** The GPU's cost per image falls when there are fewer questions per image, a smaller model or a faster GPU. If images per second rise tenfold, to around 60/s, the default PIL processor needs about **5–6 cores** of preparation. If that work happens in one serving process, it can cap throughput on its own. The torchvision backend needs about one core. This scenario is an extrapolation, not something we measured, because fewer questions per image also changes cache reuse.
 
 Other cases where GPU decoding pays:
 
@@ -129,7 +129,7 @@ Other cases where GPU decoding pays:
 ## 6. How to adopt it, from cheapest to most work
 
 1. **Fix the processor settings.** Use the torchvision backend and one PyTorch thread per worker process. This was the largest saving we measured and needs no new dependency.
-2. **Move preprocessing to the GPU in vLLM.** `--mm-processor-device cuda` runs the torchvision processor on the GPU: 0.3 ms per image. It shares the GPU with the model; in 0.34 the `auto` setting only does this for split encoder deployments, so set it explicitly and measure.
+2. **Move preprocessing to the GPU only where vLLM allows it.** `--mm-processor-device cuda` (0.3 ms per image) is refused when one instance serves the whole model, as in our setup; it applies to split deployments where separate encoder instances process images. On one GPU, step 1 is the practical fix.
 3. **Decode with DALI where you control the process.** In an in-process engine (our orchestrator runs vLLM inside its own Python process), a DALI pipeline replaces the decode threads:
 
    ```python
@@ -186,4 +186,4 @@ dali/bin/python blog/decode/dali_sweep.py           # batch size vs throughput a
 - One machine, one image size (1280×720, ~140 KB). Larger images shift more work to decoding.
 - Files were in the page cache; real storage adds its own cost.
 - The process-scaling test gave each process few images, so its 32- and 64-process points understate what a long-running pool would do.
-- We measured each stage in isolation, not DALI wired into the serving pipeline end to end. That is the next experiment, together with vLLM's `--mm-processor-device cuda`.
+- We measured each stage in isolation, not DALI wired into the serving pipeline end to end. Our end-to-end attempt with GPU preprocessing stopped at vLLM's start-up check (see above); the CPU baseline it ran first matched earlier runs (55.2 pairs/s on the same 1,000 images, against 53.4 before). Wiring DALI in through precomputed image embeddings is the next experiment.

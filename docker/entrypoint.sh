@@ -2,7 +2,7 @@
 # Container start: check the GPU, record the software/hardware versions (results/env.txt, which every
 # run script copies into its run-info.txt), make sure the model weights are present, then run the command.
 set -euo pipefail
-cd /app
+cd "$(dirname "$0")/.."
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader \
   || { echo "no GPU visible: run with --gpus all (NVIDIA Container Toolkit)"; exit 1; }
 mkdir -p results

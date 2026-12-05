@@ -224,7 +224,7 @@ What we found:
 
 - **vLLM does not use DALI.** vLLM 0.34 decodes every image with Pillow on the CPU; GPU decoding in vLLM exists only for video (PyNvVideoCodec, DeepStream).
 - **The hardware JPEG engine is real and fast.** On the RTX 6000 Ada, DALI decoded **6,637 images/s** with the JPEG engine at 75% and the CUDA cores mostly free. That is nearly twice as fast as decoding on CUDA cores, about 38× a single CPU core for decoding alone, and about 70× for decoding plus resizing.
-- **Decoding is not the expensive step; preprocessing is.** Turning a decoded image into Qwen3-VL's input (resize to a multiple of 32, normalise, cut into 16-pixel patches) takes **50–70 ms on the CPU** with default settings, about ten times longer than decoding. The torchvision backend with one thread per worker cuts decode plus preprocessing to **about 14.5 ms**. On the GPU the step takes **0.3 ms**.
+- **Decoding is not the expensive step; preprocessing is.** Turning a decoded image into Qwen3-VL's input (resize to a multiple of 32, normalise, cut into 16-pixel patches) takes **50–70 ms on the CPU** with default settings, about ten times longer than decoding. The torchvision backend with one thread per worker cuts decode plus preprocessing to **about 14.5 ms**. On the GPU the step takes **0.3 ms**, but vLLM 0.34 will not run it there when the same instance runs the model (see below).
 - **In this workload, neither is the bottleneck.** At the ceiling of ~6 images/s the GPU spends about 167 ms of compute per image. CPU preparation, 15–90 ms per image depending on settings, runs in parallel on a 128-core machine, needing well under one core in total. Faster decoding would not have changed any number in this post.
 
 **When GPU decoding and preprocessing would matter:**
@@ -237,13 +237,13 @@ What we found:
 
 **How you would use it, from easiest to hardest:**
 
-1. **Move vLLM's preprocessing to the GPU.** vLLM 0.34 has `--mm-processor-device cuda`, which runs the torchvision image processor on the GPU. That removes the CPU preprocessing step with one flag. It does share the GPU with the model, and in 0.34 the `auto` setting only does this for split encoder deployments, so it has to be set explicitly.
+1. **Speed up CPU preprocessing.** Use the image processor's torchvision backend with one thread per worker: about 14.5 ms per image instead of 50–90 ms. vLLM 0.34 also has `--mm-processor-device cuda`, but vLLM 0.34 refuses this when the same instance also runs the language model: we tried, and it stops at start-up because the processor's GPU memory would sit outside what the engine reserved for its KV cache. It is allowed only on encoder-only instances of a split encode/prefill/decode deployment.
 2. **Decode with DALI in the orchestrator.** The orchestrator runs vLLM in-process and already decodes images in a thread pool, so swapping in a DALI pipeline is contained. The decoded tensors already sit on the GPU, which pairs naturally with GPU preprocessing.
 3. **Decode with DALI behind HTTP.** The server receives JPEG bytes and decodes them inside vLLM's media loader, so using DALI there means changing vLLM itself.
 
 Two cautions. DALI needs its own GPU memory, which must come out of vLLM's `gpu_memory_utilization` share and therefore out of the KV cache, the resource this whole post is about protecting. And the hardware JPEG engine is separate silicon, but resizing and colour conversion still run on the CUDA cores.
 
-**Our conclusion on DALI.** It is impressive and worth keeping in mind, but for ten questions per image on a 4B model it would not raise throughput, because the GPU's compute is the limit. The next experiment is to rerun the ceiling test with `--mm-processor-device cuda`, then with fewer questions per image, to find where preprocessing starts to matter.
+**Our conclusion on DALI.** It is impressive and worth keeping in mind, but for ten questions per image on a 4B model it would not raise throughput, because the GPU's compute is the limit. The next experiment is to pass precomputed image embeddings from a DALI pipeline, and to rerun the ceiling test with fewer questions per image, to find where preprocessing starts to matter.
 
 ---
 
