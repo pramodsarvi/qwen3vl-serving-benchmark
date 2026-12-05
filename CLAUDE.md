@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A benchmark harness (plain Python scripts, no package, no test suite) that measures which serving method answers the most image–question pairs per second through Qwen3-VL-4B on one RTX A6000 (48 GB, Ampere), by computing each image once and reusing it via vLLM's prefix cache. It is a saturation throughput experiment: a job is one image + 5 questions, the GPU is kept full, and there is no latency budget and no camera/arrival model. `PLAN.md` is the source of truth for phases, commands and open questions; tick its checkboxes as phases complete. `WRITEUP.md` states the hypothesis and expected numbers (estimates, not measurements); `README.md` has the M1–M4 method table.
 
-Status: scripts tested only against a mock server on a Mac; never run with real vLLM. Expect small fixes for the installed vLLM version on first GPU run (engine API, metric names, CLI flags). The mock server is not in the repo.
+Status: run on one RTX 6000 Ada (48 GB, Ada, not the A6000 the defaults assume) with vLLM 0.34.0 (pinned in `docker/requirements.lock`). Measured results and their explanation are in `blog/`.
 
 ## Commands (on the GPU machine, Linux + CUDA)
 
@@ -23,6 +23,9 @@ python summarize.py                                                # results/com
 python profile_run.py                                              # optional: GPU time by category
 .venv-quant/bin/python quantize_int8.py ; python eval_quality.py fire|combined   # INT8 (own venv); quality checks
 METHOD=<winner> ./tune_grid.sh                                     # Phase 6 settings grid
+LEVELS="125 500 2000" IMAGES=2000 ./ramp.sh                        # push (HTTP M2) vs pull (orchestrator service) as load x4
+./limits.sh                                                        # orchestrator capacity search over --budget-frac
+docker/build.sh ; docker/run.sh ./ramp.sh                          # same runs in the pinned container (docker/requirements.lock)
 ```
 
 ## Architecture

@@ -1,0 +1,11 @@
+# environments, data and outputs never go into the image (data/results/weights are mounted)
+.venv/
+.venv-quant/
+dali/
+data/
+models/
+profiles/
+results/
+__pycache__/
+*.pyc
+.DS_Store

@@ -412,7 +412,7 @@ async def timed_run(a):
     from bench import read_manifest, save, pct
     model = C.model_path(a.variant)
     overrides = C.parse_overrides(a.set)
-    rows = read_manifest()[: a.images]
+    rows = read_manifest()[a.offset: a.offset + a.images]
     for i, r in enumerate(rows):
         r["_i"] = i
     llm = make_engine(model, overrides, a.priority)
@@ -464,6 +464,7 @@ async def timed_run(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", type=int, default=5000)
+    ap.add_argument("--offset", type=int, default=0, help="timed mode: skip this many manifest images")
     ap.add_argument("--variant", choices=list(C.VARIANTS), default=C.DEFAULT_VARIANT)
     ap.add_argument("--set", action="append", default=[], help="engine override key=value")
     ap.add_argument("--concurrency", type=int, default=512,

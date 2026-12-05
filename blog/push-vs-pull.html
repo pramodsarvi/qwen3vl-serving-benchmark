@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Push vs Pull Serving</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: an engineering blog post, measured and plain, finding first
+   IDEA a metro map: two routes (push, pull) from the same clients to the same GPU, each drawn as one thick line
+   PICTURE the throughput-vs-load chart: blue line holds, red line collapses; later the mechanism diagrams
+   COLOUR white ground, ink black, line blue #0a5cff = orchestrator, line red #e6261f = HTTP push, amber #ffb400 = KV cache
+   TYPE Figtree 800 for titles and figures, Figtree 400 for text
+   LAYOUT title and key figures across the top, big chart full width beneath; then one column of text with full-width figures */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1116);--ink:light-dark(#111418,#e9ecf1);--mute:light-dark(#5b6270,#9aa3b2);--rule:light-dark(#e3e6eb,#252b35);--panel:light-dark(#f5f7fa,#151a22);--blue:light-dark(#0a5cff,#5b93ff);--red:light-dark(#e6261f,#ff5b52);--amber:#ffb400;--green:light-dark(#00a05a,#2fcf86)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Figtree,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.col{max-width:760px}
+h1{font-weight:800;font-size:clamp(32px,4.6vw,52px);line-height:1.05;letter-spacing:-.02em;margin:0 0 14px;text-wrap:balance;max-width:20ch}
+h2{font-weight:800;font-size:clamp(24px,3vw,32px);line-height:1.1;letter-spacing:-.015em;margin:0 0 12px;text-wrap:balance}
+h3{font-weight:800;font-size:19px;margin:26px 0 6px}
+p{margin:0 0 14px}
+.lede{font-size:19px;max-width:62ch;color:var(--ink)}
+.meta{color:var(--mute);font-size:14px}
+.top{border-top:10px solid var(--blue);position:relative}
+.top::after{content:"";position:absolute;top:-10px;right:0;width:38%;height:10px;background:var(--red)}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:12px;margin:22px 0 8px}
+.k{border-left:6px solid var(--blue);padding:4px 0 4px 12px}
+.k.r{border-color:var(--red)}.k.a{border-color:var(--amber)}
+.k b{display:block;font-weight:800;font-size:clamp(26px,3.2vw,36px);line-height:1.1;white-space:nowrap}
+.k span{font-size:14px;color:var(--mute)}
+.fig{position:relative;min-height:340px}.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.fig.tall{min-height:400px}.fig.short{min-height:280px}
+figure{margin:22px 0 28px}
+figcaption{font-size:14px;color:var(--mute);margin-top:8px;max-width:80ch}
+svg text{font-family:Figtree,system-ui,sans-serif;font-size:13px;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+svg .m{fill:var(--mute)}
+.dia{width:100%;height:auto;display:block}
+.dia text{font-size:13px}
+.nav{display:flex;gap:18px;overflow-x:auto;padding:12px max(5vw,16px);border-bottom:1px solid var(--rule);font-size:15px;background:var(--bg)}
+.nav a{flex:none;color:var(--ink);text-decoration:none;font-weight:600}
+.nav a:hover,.nav a:focus-visible{color:var(--blue)}
+@media(min-width:900px){.nav{position:sticky;top:0;z-index:5}}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px}
+.card{background:var(--panel);padding:18px 20px;border-radius:6px}
+.card h3{margin-top:0}
+.card.b h3{color:var(--blue)}.card.r h3{color:var(--red)}
+ul{padding-left:20px;margin:0 0 14px}li{margin:4px 0}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+th{font-weight:600;color:var(--mute);font-size:14px}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+tr.o td:nth-child(2){color:var(--blue);font-weight:600}tr.h td:nth-child(2){color:var(--red);font-weight:600}
+pre{overflow-x:auto;background:var(--panel);padding:14px 16px;border-radius:6px;font-size:14px;line-height:1.5}
+code{font-size:.92em;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--amber);padding:2px 0 2px 14px;margin:18px 0;color:var(--ink)}
+.legend{display:flex;flex-wrap:wrap;gap:16px;font-size:14px;margin-bottom:6px}
+.legend i{display:inline-block;width:18px;height:4px;vertical-align:middle;margin-right:6px;border-radius:2px}
+@media(max-width:600px){body{font-size:16px}table{font-size:13px}th,td{padding:6px 5px}}
+</style>
+</head>
+<body>
+
+<header class="band top">
+<div class="wrap">
+<h1>Under overload, the orchestrator held 58–67 pairs/s with no errors. The HTTP clients fell to 15–19 and lost most of their requests.</h1>
+<p class="lede">Same model, same GPU, same vLLM, same images. The only difference is who decides what goes into the KV cache and when. This post explains the two serving philosophies, what each does to the prefix cache, and what we measured when we pushed both to 16× their comfortable load.</p>
+<p class="meta">Qwen3-VL-4B-Instruct (BF16) · 1 × RTX 6000 Ada 48 GB · vLLM 0.34.0 · 10 questions per image · measured 5 Dec 2026</p>
+<div class="figs">
+<div class="k"><b>66.9 pairs/s</b><span>orchestrator at 500 images in flight, 0 errors</span></div>
+<div class="k r"><b>15.1 pairs/s</b><span>HTTP clients at the same load, 81% of requests timed out</span></div>
+<div class="k a"><b>84% vs 51%</b><span>prefix-cache hit rate, orchestrator vs HTTP at that load</span></div>
+<div class="k"><b>~55–60</b><span>pairs/s: the GPU's measured ceiling for this workload</span></div>
+</div>
+<figure>
+<div class="legend"><span><i style="background:var(--blue)"></i>Orchestrator (pull, admission by KV tokens)</span><span><i style="background:var(--red)"></i>HTTP clients (push, 10 requests per image at once)</span></div>
+<div class="fig tall"><svg id="c1" role="img" aria-label="Answered pairs per second against offered load. The orchestrator stays between 54 and 67; the HTTP clients drop from 54 to 15 and 19."></svg></div>
+<figcaption>Answered image–question pairs per second as offered load multiplies by 4. Labels under the red points are the share of requests that timed out (60 s with no response). Load is images in flight; each image is 10 requests.</figcaption>
+</figure>
+</div>
+</header>
+
+<nav class="nav" aria-label="Sections">
+<a href="#setup">The workload</a><a href="#story">How we got here</a><a href="#kv">How the cache works</a><a href="#step">Inside one vLLM step</a><a href="#philosophies">Two philosophies</a><a href="#collapse">Why push collapses</a><a href="#pull">How pull protects the cache</a><a href="#limit">Finding the limit</a><a href="#busy">Busy is not useful</a><a href="#lessons">Lessons</a><a href="#faq">FAQ</a><a href="#results">All results</a><a href="#repro">Reproduce</a>
+</nav>
+
+<main>
+<section class="band" id="setup"><div class="wrap"><div class="col">
+<h2>The workload: one image, ten questions, as fast as possible</h2>
+<p>Each job is one still frame from a security camera plus the same ten questions: describe the scene, count people and vehicles, is there fire or smoke, is everyone wearing a helmet, a vest, other protective equipment, is anything suspicious, is anyone lying on the ground, is any text readable, what are the weather and light. Every answer is short, about 13–18 tokens on average.</p>
+<p>That shape makes the prompt very lopsided. A prompt is laid out as <code>[system prompt][image][question]</code>. The image becomes roughly 650 tokens; the question is a few dozen. Across ten questions an image is about <b>6,900 prompt tokens</b>, of which about 6,000 are the same image repeated ten times.</p>
+<p>So the whole game is: compute each image once, then answer the other nine questions from the cache. Done perfectly, the GPU computes only about <b>1,050–1,100 prompt tokens per image</b> (one image plus ten short questions) instead of 6,900. That is a hit rate of about 84–85%. The remaining 15% is the questions themselves, which are different every time and must always be computed. <b>84–85% is the ceiling for this workload, not a shortfall.</b></p>
+<p>This is a throughput test. All jobs are available up front; there is no arrival schedule or latency target. We measure answered pairs per second, errors, the cache hit rate, prompt tokens actually computed per image, and how steady the rate is in 5-second windows.</p>
+</div></div></section>
+
+<section class="band" id="story" style="background:var(--panel)"><div class="wrap"><div class="col">
+<h2>How we got here: three surprises on the way to the ramp</h2>
+<p>The comparison in this post was not the plan. We set out to benchmark two runs at a fixed, comfortable load and kept being pushed toward the real question by what the measurements showed.</p>
+<h3>Surprise 1: the queue size was not the load</h3>
+<p>The first runs kept 1,250 requests in flight (25 clients × 50). The orchestrator settled at about 51 pairs/s with 125 images in flight, and the obvious next step was to raise the load. But vLLM was configured with <code>max_num_seqs = 256</code>: however many requests are queued, it only ever runs 256 sequences at once. Raising client concurrency alone would only have made a longer queue. For every high-load run we raised it to 2,048, and the prefill chunk (<code>max_num_batched_tokens</code>) from 16K to 32K tokens, on both systems.</p>
+<h3>Surprise 2: counting images is not the same as fitting them</h3>
+<p>Next we gave the orchestrator 10,000 requests, which its original rule turned into "up to 1,000 images in flight". It collapsed: after two and a half minutes it had finished <b>7 images, about 0.6 pairs/s</b>, with the GPU 100% busy and the KV cache 93–99% full. 1,000 images is about <b>720,000 image tokens</b>, three and a half times the whole 207,000-token cache. The worker started all 1,000 first questions and then their fan-outs, so vLLM's queue filled with more than 8,000 requests for images that could not all be cached. Images were evicted before their siblings ran. The orchestrator had turned itself into a push system.</p>
+<p>The fix was to make the limit what actually matters: <b>tokens</b>. The worker now admits images while their tokens fit in a share of the KV cache, and the image count is free to vary (81 to 324 images in the runs below, depending on the budget).</p>
+<h3>Surprise 3: you cannot see overload in GPU utilisation</h3>
+<p>Our first instinct for "using 100% of the hardware" was to watch <code>nvidia-smi</code>. Every overloaded run, the ones that delivered almost nothing included, showed 90–100% GPU utilisation. So we added per-second GPU sampling and, more usefully, vLLM's own gauges every 5 seconds: running and waiting requests, KV cache use, preemptions and finished requests. The finished-request counter gives answered pairs per second in 5-second windows, which shows whether a system is steady or just busy.</p>
+<p>Then we changed the question from "how fast at load X" to "what happens as load keeps multiplying". The HTTP side should start failing; the orchestrator should keep running at its ceiling.</p>
+</div></div></section>
+
+<section class="band" id="kv"><div class="wrap"><div class="col">
+<h2>How the KV cache and prefix cache work</h2>
+<p>A transformer turns every prompt token into key and value vectors at every layer, and keeps them while the request generates its answer. That store is the <b>KV cache</b>. For Qwen3-VL-4B it costs about <b>144 KB per token</b> (36 layers × 8 KV heads × 128 dims × key and value × 2 bytes). On this GPU vLLM had <b>28.5 GB</b> for it after weights and working memory: <b>207,360 tokens</b> in 3,240 blocks of 64 tokens.</p>
+<p>vLLM's <b>prefix cache</b> reuses those blocks across requests. Each full block is identified by a hash of its tokens and everything before it. When a new request arrives, vLLM walks its prompt block by block and reuses every block already in memory. Because our layout puts the system prompt and the image first, the ten questions of one image share the same leading ~650 tokens, and nine of the ten can skip computing them.</p>
+</div>
+<figure>
+<svg class="dia" viewBox="0 0 900 270" role="img" aria-label="Ten requests for one image share the system prompt and image blocks in the KV cache; only each question's own tokens are computed per request.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g style="color:var(--ink)">
+<text x="0" y="22" font-weight="800">One image, ten requests</text>
+<rect x="0" y="40" width="70" height="30" fill="var(--mute)" opacity=".35"/><text x="35" y="60" text-anchor="middle">system</text>
+<rect x="70" y="40" width="330" height="30" fill="var(--amber)"/><text x="235" y="60" text-anchor="middle">image ≈ 650 tokens</text>
+<g id="qrow">
+<rect x="400" y="40" width="40" height="30" fill="var(--blue)"/><text x="470" y="60" class="m">question 1: computed</text>
+</g>
+<rect x="0" y="80" width="400" height="22" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5 4"/><text x="200" y="96" text-anchor="middle" class="m">cache hit</text>
+<rect x="400" y="80" width="34" height="22" fill="var(--blue)"/><text x="470" y="96" class="m">question 2</text>
+<rect x="0" y="110" width="400" height="22" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5 4"/><text x="200" y="126" text-anchor="middle" class="m">cache hit</text>
+<rect x="400" y="110" width="46" height="22" fill="var(--blue)"/><text x="470" y="126" class="m">question 3</text>
+<text x="200" y="152" text-anchor="middle" class="m">⋮  seven more</text>
+<rect x="0" y="164" width="400" height="22" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5 4"/><text x="200" y="180" text-anchor="middle" class="m">cache hit</text>
+<rect x="400" y="164" width="38" height="22" fill="var(--blue)"/><text x="470" y="180" class="m">question 10</text>
+<line x1="640" y1="55" x2="700" y2="55" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<rect x="710" y="30" width="190" height="200" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+<text x="805" y="54" text-anchor="middle" font-weight="800">KV cache</text>
+<text x="805" y="74" text-anchor="middle" class="m">207,360 tokens</text>
+<g>
+<rect x="726" y="90" width="158" height="18" fill="var(--amber)"/><rect x="726" y="112" width="158" height="18" fill="var(--amber)" opacity=".75"/><rect x="726" y="134" width="158" height="18" fill="var(--amber)" opacity=".5"/><rect x="726" y="156" width="158" height="18" fill="none" stroke="var(--mute)" stroke-dasharray="3 3"/>
+</g>
+<text x="805" y="196" text-anchor="middle" class="m">least recently used</text>
+<text x="805" y="214" text-anchor="middle" class="m">evicted first</text>
+<text x="0" y="230" class="m">Computed per image when reuse works: ≈ 650 + 10 × question ≈ 1,100 tokens of ≈ 6,900</text>
+<text x="0" y="252" class="m">If the image is evicted between questions, it is computed again: every miss costs ≈ 650 tokens</text>
+</g>
+</svg>
+<figcaption>Prefix sharing: the system prompt and image are stored once; each of the ten requests computes only its own question. The cache keeps blocks by recency, so an image whose questions are spread out in time can be evicted between them.</figcaption>
+</figure>
+<div class="col">
+<p>The catch is <b>eviction</b>. The cache is a shared space. When it is full and a new request needs blocks, vLLM frees the least recently used blocks that no running request is holding. vLLM has no notion that an image's block will be needed again in two seconds by its sixth question. If many unrelated images pass through in between, the image is gone and the next question computes it from scratch.</p>
+<p>The second hazard is <b>preemption</b>. vLLM lets requests start before it knows how long their answers will be. If running requests then grow and the cache runs out, vLLM pauses some of them, frees their blocks and later recomputes them. Both eviction and preemption turn GPU time into repeated work.</p>
+<p>With about 207K tokens and about 650 per image, only a few hundred images fit at once, and that space is shared with every running request's question and answer. Whether reuse survives therefore depends almost entirely on <b>how many different images are in the cache's working set at the same time</b>. That is exactly what the two philosophies disagree about.</p>
+</div></div></section>
+
+<section class="band" id="step" style="background:var(--panel)"><div class="wrap"><div class="col">
+<h2>Inside one vLLM step: where the cache wins and loses</h2>
+<p>vLLM runs the GPU in steps. In each step its scheduler builds one batch from running and waiting requests, within two limits: at most <code>max_num_seqs</code> sequences (2,048 here) and at most <code>max_num_batched_tokens</code> new tokens (32,768 here). A running request contributes one new token for decoding; a waiting request contributes a chunk of its prompt for prefill. This is continuous batching with chunked prefill: a long prompt is spread over several steps while other requests keep decoding.</p>
+<p>When the scheduler takes a waiting request, it does three things that decide the cache's fate:</p>
+<ol>
+<li><b>Look up the prefix.</b> It hashes the prompt in full 64-token blocks and finds the longest run of blocks already in memory. Those tokens are hits and are not computed. For a sibling question whose image is still cached, that is about 650 tokens skipped.</li>
+<li><b>Allocate the rest.</b> It needs free blocks for the uncached part of the prompt, and later for every answer token. Free blocks come from a queue ordered by last use. A block holding an image whose questions are all finished is free, but it keeps its contents, and its hash, until something else claims it.</li>
+<li><b>Admit or wait.</b> If there are not enough free blocks, the request waits. If running requests later need blocks and none are free, the scheduler preempts a running request, frees its blocks and recomputes it later.</li>
+</ol>
+<p>Two consequences matter for this workload.</p>
+<p><b>Ten siblings at once can all miss.</b> An image's blocks only become reusable once its prefill has computed and stored them. If all ten questions enter the same scheduling window before that, several can be scheduled before the image is cached and compute it themselves. At light load it is mild: the HTTP side computed 1,215 tokens per image against the orchestrator's 1,086, about 12% more. The orchestrator avoids it by sending question 1 alone and waiting for its first output token, which proves the prefill is done.</p>
+<p><b>The scheduler cannot see jobs.</b> vLLM's order of admission and eviction knows nothing about the fact that ten requests belong together, or that a freed image block will be wanted again in a moment. Under light load, recency is a good enough guess. Under overload, with thousands of requests from hundreds of images interleaved in the queue, it is a poor one: by the time an image's sixth question reaches the front, the image's blocks have been claimed by other work.</p>
+</div></div></section>
+
+<section class="band" id="philosophies" style="background:var(--bg)"><div class="wrap">
+<div class="col">
+<h2>Two philosophies: push the work in, or pull only what fits</h2>
+<p>Both systems start from the same 25 client processes holding the same backlog of images. They differ in where the waiting happens and who controls the cache's working set.</p>
+</div>
+<figure>
+<svg class="dia" viewBox="0 0 900 330" role="img" aria-label="Push: clients send requests straight into vLLM's queue. Pull: clients submit jobs to a Redis queue; a worker admits images to vLLM only while they fit in a KV token budget.">
+<defs><marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--red)"/></marker><marker id="abl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--blue)"/></marker></defs>
+<text x="0" y="22" font-weight="800" style="fill:var(--red)">Push: HTTP clients → vllm serve</text>
+<rect x="0" y="40" width="130" height="80" rx="6" fill="none" stroke="var(--ink)" stroke-width="1.5"/><text x="65" y="74" text-anchor="middle">25 clients</text><text x="65" y="94" text-anchor="middle" class="m">10 requests/image</text>
+<line x1="132" y1="80" x2="260" y2="80" stroke="var(--red)" stroke-width="8" marker-end="url(#ab)"/><text x="196" y="66" text-anchor="middle" class="m">every request</text>
+<rect x="270" y="40" width="250" height="80" rx="6" fill="none" stroke="var(--red)" stroke-width="2"/><text x="395" y="66" text-anchor="middle">vLLM waiting queue</text><text x="395" y="86" text-anchor="middle" class="m">up to 4,000+ requests,</text><text x="395" y="104" text-anchor="middle" class="m">timing out at 60 s</text>
+<line x1="522" y1="80" x2="640" y2="80" stroke="var(--red)" stroke-width="8" marker-end="url(#ab)"/><text x="581" y="66" text-anchor="middle" class="m">whatever fits</text>
+<rect x="650" y="40" width="250" height="80" rx="6" fill="var(--amber)" opacity=".9"/><text x="775" y="74" text-anchor="middle" style="stroke:none">KV cache + GPU</text><text x="775" y="94" text-anchor="middle" style="stroke:none">evicts, preempts</text>
+<text x="0" y="192" font-weight="800" style="fill:var(--blue)">Pull: clients → API → Redis → orchestrator worker</text>
+<rect x="0" y="210" width="130" height="80" rx="6" fill="none" stroke="var(--ink)" stroke-width="1.5"/><text x="65" y="244" text-anchor="middle">25 clients</text><text x="65" y="264" text-anchor="middle" class="m">1 job/image</text>
+<line x1="132" y1="250" x2="200" y2="250" stroke="var(--blue)" stroke-width="8" marker-end="url(#abl)"/>
+<rect x="210" y="210" width="150" height="80" rx="6" fill="none" stroke="var(--blue)" stroke-width="2"/><text x="285" y="244" text-anchor="middle">Redis job queue</text><text x="285" y="264" text-anchor="middle" class="m">waiting is free</text>
+<line x1="362" y1="250" x2="410" y2="250" stroke="var(--blue)" stroke-width="8" marker-end="url(#abl)"/>
+<rect x="420" y="210" width="190" height="80" rx="6" fill="var(--blue)"/><text x="515" y="240" text-anchor="middle" style="fill:#fff;stroke:none">admission gate</text><text x="515" y="260" text-anchor="middle" style="fill:#fff;stroke:none">image tokens ≤ budget</text><text x="515" y="278" text-anchor="middle" style="fill:#fff;stroke:none">Q1 first, then Q2–Q10</text>
+<line x1="612" y1="250" x2="640" y2="250" stroke="var(--blue)" stroke-width="8" marker-end="url(#abl)"/>
+<rect x="650" y="210" width="250" height="80" rx="6" fill="var(--amber)" opacity=".9"/><text x="775" y="244" text-anchor="middle" style="stroke:none">KV cache + GPU</text><text x="775" y="264" text-anchor="middle" style="stroke:none">working set fits</text>
+<text x="515" y="316" text-anchor="middle" class="m">released when all 10 answers are done</text>
+</svg>
+<figcaption>Push puts every request directly into the engine and lets its scheduler and LRU cache cope. Pull keeps the backlog outside the GPU and lets in only the images whose tokens fit a budget, so the cache's working set never exceeds what it can hold.</figcaption>
+</figure>
+<div class="two">
+<div class="card r"><h3>Push: "the engine will sort it out"</h3>
+<ul>
+<li>The unit is the <b>request</b>. Each client keeps N requests open; an image's 10 questions go out at the same moment.</li>
+<li>All waiting happens <b>inside vLLM</b>, which sees 10 unrelated requests, not one job.</li>
+<li>The cache's working set is set by <b>how much the clients send</b>, not by what fits.</li>
+<li>Overload shows up as <b>timeouts</b>. A request that times out has often already used GPU time, which is then thrown away.</li>
+<li>It is simple, standard and stateless, and at light load it works as well as anything.</li>
+</ul></div>
+<div class="card b"><h3>Pull: "admit only what you can finish"</h3>
+<ul>
+<li>The unit is the <b>job</b>: one image and its 10 questions, tracked together.</li>
+<li>Waiting happens in a <b>Redis queue outside the GPU</b>, where it costs nothing.</li>
+<li>A worker admits a new image only while the image tokens in flight fit a <b>KV token budget</b>, and frees its share when all 10 answers are in.</li>
+<li>Per image it sends <b>question 1 first</b> and the other 9 once question 1 has produced output, so its prefill, and the image, are already cached.</li>
+<li>Overload shows up as <b>longer queueing</b>, never as failed work.</li>
+</ul></div>
+</div>
+</div></section>
+
+<section class="band" id="collapse" style="background:var(--panel)"><div class="wrap">
+<div class="col">
+<h2>Why push collapses once load exceeds capacity</h2>
+<p>At 125 images in flight both systems ran at about 54 pairs/s and the prefix cache worked in both (82.5% vs 84.3%). The HTTP side already showed strain: the KV cache averaged 93% full, vLLM preempted requests 249 times, and 1.8% of requests timed out.</p>
+<p>At 500 and 2,000 images in flight the push side entered a feedback loop.</p>
+<ol>
+<li><b>The queue outgrows the cache.</b> Thousands of requests sit in vLLM's queue, for hundreds of distinct images, far more than the ~300 that fit.</li>
+<li><b>Images are evicted before their questions run.</b> Siblings of an image wait behind other images; by the time they run, the image's blocks were freed. The hit rate fell to 51%, and computed prompt tokens per image rose from about 1,100 to 1,768, so the average image was computed about twice.</li>
+<li><b>Requests time out after the GPU has worked on them.</b> Queue time passes 60 s, the client gives up, vLLM aborts the request, and any prefill already done is wasted. 81% and 90% of requests were lost.</li>
+<li><b>Less useful work means longer queues.</b> Repeated and abandoned work slows real progress, so more requests time out.</li>
+</ol>
+<p>This is congestion collapse: the GPU stays busy, but answered work (goodput) falls far below what it could deliver.</p>
+</div>
+<div class="two">
+<figure><div class="legend"><span><i style="background:var(--blue)"></i>Orchestrator</span><span><i style="background:var(--red)"></i>HTTP clients</span><span><i style="background:var(--mute)"></i>ceiling ≈ 85%</span></div>
+<div class="fig short"><svg id="c2" role="img" aria-label="Prefix-cache hit rate against load: orchestrator flat at 84 to 85 percent, HTTP falls from 82.5 to 51 and 54 percent."></svg></div>
+<figcaption>Prefix-cache hit rate by load. The orchestrator sits at the workload's ceiling at every load.</figcaption></figure>
+<figure><div class="legend"><span><i style="background:var(--blue)"></i>Orchestrator</span><span><i style="background:var(--red)"></i>HTTP clients</span></div>
+<div class="fig short"><svg id="c3" role="img" aria-label="Prompt tokens computed per image: orchestrator about 1,050 to 1,100; HTTP 1,215 then 1,768 at 500 images."></svg></div>
+<figcaption>Prompt tokens computed per image. The HTTP value at 2,000 (905) is low only because 90% of requests were aborted before they were fully prefilled; it is not a sign of reuse.</figcaption></figure>
+</div>
+</div></section>
+
+<section class="band" id="pull"><div class="wrap">
+<div class="col">
+<h2>How pull keeps the cache useful at any load</h2>
+<h3>1. Admission is measured in KV tokens, not requests</h3>
+<p>The worker knows each image's token cost before it starts (it applies the same resize rule as vLLM's image processor). It admits a new image only while the image tokens in flight stay under a budget, set here to 40% of the KV cache, about 83K tokens. The rest of the cache is left for questions, answers and decode growth. The working set never exceeds what the cache can hold, so LRU eviction has nothing useful to throw away.</p>
+<h3>2. Prime, then fan out</h3>
+<p>Sending all 10 questions at once looks efficient but is not. Ten prompts for an image that is not yet cached can all be scheduled before any of them has finished computing it. The orchestrator sends question 1 alone. Once it produces its first output, its prefill is complete and the image is in the cache, and only then are questions 2–10 sent. They all hit.</p>
+<h3>3. The backlog waits outside the engine</h3>
+<p>Jobs that are not admitted stay in Redis. They hold no KV blocks, cause no eviction or preemption, and cannot time out half-computed. Overload only makes the queue longer: median job time went from 17 s at 125 images to 72 s at 500 and 196 s at 2,000, while throughput held at 54–67 pairs/s with zero errors.</p>
+</div>
+<figure>
+<div class="legend"><span><i style="background:var(--blue)"></i>Orchestrator, 500 images in flight</span><span><i style="background:var(--red)"></i>HTTP clients, 500 images in flight</span></div>
+<div class="fig"><svg id="c4" role="img" aria-label="Pairs per second in 5-second windows over the run: the orchestrator holds around 50 to 90; HTTP swings between 0 and 58 and spends long stretches at 0."></svg></div>
+<figcaption>Answered pairs per second in 5-second windows, same offered load (5,000 requests). The orchestrator settles into a steady band within 30 s. The HTTP side spends long stretches near zero while the GPU works on requests that will time out. Gaps in the red line are where the overloaded server did not answer its own metrics endpoint.</figcaption>
+</figure>
+</div></section>
+
+<section class="band" id="limit" style="background:var(--panel)"><div class="wrap">
+<div class="col">
+<h2>Finding the limit: the budget barely matters, the ceiling is about 55–60 pairs/s</h2>
+<p>To find the orchestrator's true peak we removed the API and the clients, offered 1,000 images at once (so load always exceeded capacity) and varied the KV budget from 20% to 80%, with vLLM allowed 2,048 running sequences and 32K-token prefill chunks. Each point used a fresh set of 1,000 images.</p>
+</div>
+<figure>
+<div class="fig short"><svg id="c5" role="img" aria-label="Pairs per second against KV budget: 58.8 at 20 percent, 49.8 at 30, 53.4 at 40, 54.0 at 60, 56.1 at 80, with preemptions only at 80 percent."></svg></div>
+<figcaption>Throughput by KV budget (bars), with the peak share of the KV cache used and the number of images in flight. Different image sets per point add roughly ±10% noise, which is larger than any trend here.</figcaption>
+</figure>
+<div class="col">
+<p>Every setting landed between 50 and 59 pairs/s. Images in flight ranged from 81 to 324, yet throughput did not follow, so the GPU's compute, not the cache, is the bottleneck once the cache is protected. At 80% the cache peaked at 99% full and vLLM preempted 142 times, the first sign of the push side's problems, though the hit rate held at 83.5%. A budget of 20–60% is safe. The best single result was 66.9 pairs/s (500-image ramp level, a different image set), so we read the ceiling as <b>about 55–65 pairs/s, roughly 6 images/s</b>, for ten questions per image on this GPU.</p>
+<h3>The same scheduler, admitting by count instead of tokens</h3>
+<p>The comparison that matters most is not between budgets but between the two ways of setting the limit. Everything below is the orchestrator: same code, same prime-then-fan-out. Only the admission rule changes.</p>
+</div>
+<div class="scroll"><table>
+<thead><tr><th>Admission rule</th><th>Images in flight</th><th>Image tokens in flight</th><th>Pairs/s</th><th>KV cache</th><th>vLLM queue</th></tr></thead>
+<tbody>
+<tr class="o"><td>count: 125 images</td><td>125</td><td>≈ 64K–110K</td><td>51 (rising)</td><td>not sampled</td><td>not sampled</td></tr>
+<tr class="h"><td>count: 1,000 images</td><td>1,000</td><td>≈ 720K (3.5 × cache)</td><td>0.6</td><td>93–99%</td><td>&gt; 8,000 waiting</td></tr>
+<tr class="o"><td>tokens: 20–80% of cache</td><td>81–324</td><td>≤ 41K–166K</td><td>50–59</td><td>28–99% peak</td><td>0–422 waiting on average</td></tr>
+</tbody></table></div>
+<p class="meta" style="margin-top:8px">The 1,000-image row is the first 2.5 minutes of a run we stopped (7 images finished); the 125-image row was stopped at 2,448 images. Both used vLLM's limits raised as above except the 125-image run, which used max_num_seqs 256.</p>
+
+</div></section>
+
+<section class="band" id="busy"><div class="wrap"><div class="col">
+<h2>"100% GPU utilisation" is not the goal</h2>
+<p>Under overload the HTTP side kept the GPU 91–100% busy while delivering a quarter of the orchestrator's answered work. The orchestrator ran at 87–96%. GPU utilisation counts time a kernel is running, not whether its result is used. Recomputed images, preempted requests and prefills for requests that later time out all count as "busy".</p>
+<p>The metrics that matter for this workload are answered pairs per second, prompt tokens computed per image (ideal ≈ 1,100) and errors. The orchestrator's lower utilisation is mainly its start and end, when fewer images are in flight, and short gaps between admission waves.</p>
+<p class="note">The remaining headroom is in steadiness, not cache management. In some runs the orchestrator's 5-second rate still dips sharply when a group of images finishes together and the next group is still on its first question. Smoother admission (start images continuously rather than in waves) is the next thing to try.</p>
+</div></div></section>
+
+<section class="band" id="lessons" style="background:var(--panel)"><div class="wrap"><div class="col">
+<h2>Lessons</h2>
+<ol>
+<li><b>Measure goodput, not utilisation.</b> Answered pairs per second, prompt tokens computed per image and errors tell you whether the GPU is doing useful work. GPU utilisation and power draw looked almost the same in the best and worst runs.</li>
+<li><b>Know your hit-rate ceiling.</b> For one image and ten short questions it is about 85%. At 84–85% there is nothing left to gain from caching; past that point, throughput comes from the GPU, not from the scheduler.</li>
+<li><b>Put the queue where waiting is free.</b> A request waiting inside the engine competes for the cache and can time out after it has been partly computed. A job waiting in Redis costs nothing.</li>
+<li><b>Admit by the scarce resource.</b> The scarce resource here is KV cache tokens, not requests and not images. A count-based limit that is safe for small images is a disaster for large ones; a token budget adapts to both.</li>
+<li><b>Prime before you fan out.</b> Send one question, wait for its first token, then send the rest. That turns "probably cached" into "certainly cached" for nine of ten requests.</li>
+<li><b>Leave headroom in the cache.</b> Budgets up to 60% of the KV cache ran without preemptions. At 80% preemptions began. The rest of the cache is needed for questions, answers and decode growth.</li>
+<li><b>Expect overload to look like latency, and plan for it.</b> With pull, overload makes jobs wait longer (17 s → 196 s median here) but nothing fails. That is the right failure mode for a batch workload. For an interactive one you would add a queue-length limit and reject early, before any GPU time is spent.</li>
+</ol>
+</div></div></section>
+
+<section class="band" id="faq"><div class="wrap"><div class="col">
+<h2>FAQ</h2>
+<h3>Couldn't the HTTP clients just send less?</h3>
+<p>Yes. At 125 images in flight they matched the orchestrator. But then the clients need to know the server's capacity, which changes with image size, answer length and engine settings, and every client has to agree. That is admission control, just spread across clients that cannot see the cache. The orchestrator does it in one place, with the real token cost of each image.</p>
+<h3>Why not prime-then-fan-out from the HTTP clients?</h3>
+<p>It helps with the simultaneous-miss problem, and the project has that method (M2b). It does not solve overload: the waiting still happens inside vLLM, so images can still be evicted between question 1 and questions 2–10 when the queue is long.</p>
+<h3>Would a bigger cache fix push?</h3>
+<p>It moves the cliff. FP8 KV storage would roughly double the cache to about 400K tokens, so push would hold up at higher loads. But any offered load larger than the cache's working set, at any cache size, brings back the same collapse. Admission control works at every size.</p>
+<h3>Why a 60-second timeout?</h3>
+<p>It is a common gateway default, and some deadline is needed for overload to be visible. A longer timeout trades errors for latency and makes the queue, and the eviction, worse. The timeout here is a read timeout: no data from the server for 60 s.</p>
+<h3>Is the orchestrator always better?</h3>
+<p>At light load the two were equal, and push is simpler: no queue, no worker, standard API. The orchestrator wins when load can exceed capacity, which in a throughput job it always does. It also needs the work to come as jobs whose requests share a prefix; for unrelated single requests there is nothing to protect.</p>
+</div></div></section>
+
+<section class="band" id="results" style="background:var(--panel)"><div class="wrap">
+<h2>All results</h2>
+<div class="scroll"><table>
+<thead><tr><th>Images in flight</th><th>System</th><th>Pairs/s</th><th>Errors</th><th>Hit rate</th><th>Tokens computed / image</th><th>GPU busy</th><th>Preemptions</th><th>Median job</th></tr></thead>
+<tbody id="tb"></tbody>
+</table></div>
+<p class="meta" style="margin-top:12px">Ramp: 2,000 images per level, 25 clients, HTTP timeout 60 s with no response, orchestrator budget 40% of the KV cache, vLLM max_num_seqs 2,048 and max_num_batched_tokens 32,768 on both. Capacity search: 1,000 images per point, orchestrator only, no API. Errors are timed-out requests (HTTP) or failed jobs (orchestrator).</p>
+</div></section>
+
+<section class="band" id="repro"><div class="wrap"><div class="col">
+<h2>Reproduce it</h2>
+<p>Each test is one script with its settings as environment variables. Each run writes the git commit, the hardware and software versions, every setting, the code patch and per-second GPU and vLLM samples to <code>results/&lt;tag&gt;/</code>. Each load level uses its own fixed slice of the image manifest, so a rerun sees the same images.</p>
+<pre><code>./setup.sh                                   # venv, vLLM 0.34.0, weights
+LEVELS="125 500 2000" IMAGES=2000 ./ramp.sh  # push vs pull as load multiplies by 4
+./limits.sh                                  # orchestrator capacity search over KV budget
+./e2e.sh                                     # simple two-run comparison</code></pre>
+<p>Caveats. One GPU, one model, one prompt set, and short answers (about 13–18 tokens); longer answers move the bottleneck toward decode and give push more slack. The HTTP timeout is a read timeout (no data for 60 s), not a cap on total time. The test bench is an RTX 6000 Ada (Ada, compute 8.9), not the A6000 the project originally targeted. The code ran from commit 1c42432 plus uncommitted script changes saved with the results.</p>
+</div></div></section>
+</main>
+
+<script>
+{
+const R=[
+{l:125,s:'Orchestrator',p:54.43,e:'0',h:84.3,t:1086,g:93,pr:0,j:'17 s'},
+{l:125,s:'HTTP clients',p:54.19,e:'367 (1.8%)',h:82.5,t:1215,g:100,pr:249,j:'50 s'},
+{l:500,s:'Orchestrator',p:66.86,e:'0',h:83.9,t:1043,g:96,pr:0,j:'72 s'},
+{l:500,s:'HTTP clients',p:15.11,e:'16,292 (81%)',h:51.2,t:1768,g:99,pr:162,j:'61 s'},
+{l:2000,s:'Orchestrator',p:58.12,e:'0',h:85.0,t:1109,g:96,pr:0,j:'196 s'},
+{l:2000,s:'HTTP clients',p:19.36,e:'18,066 (90%)',h:54.4,t:905,g:91,pr:348,j:'98 s'}];
+const ERR={125:'1.8% lost',500:'81% lost',2000:'90% lost'};
+const LIM=[{f:20,p:58.77,kv:28,im:81,pr:0},{f:30,p:49.8,kv:43,im:92,pr:0},{f:40,p:53.43,kv:69,im:161,pr:0},{f:60,p:54.01,kv:95,im:243,pr:0},{f:80,p:56.11,kv:99,im:324,pr:142}];
+const O5=[[5,0.6],[10,0.6],[15,30],[20,266],[25,34.6],[30,70.6],[35,98.4],[40,103],[45,62],[50,66.8],[55,80],[60,86.4],[65,69],[70,77.4],[75,60.4],[80,72],[85,68.2],[90,60.4],[95,63.2],[100,57.7],[106,48.8],[111,70.8],[116,59.4],[121,62.2],[126,68.2],[131,48.8],[136,65.6],[141,50.8],[146,57.2],[151,39.8],[156,57],[161,58],[166,71],[171,58.4],[176,77.4],[181,72],[186,57.6],[191,66.4],[196,68.8],[201,71.4],[206,60],[211,74.2],[216,76.6],[221,65.2],[226,81.6],[231,69.8],[236,73.6],[241,78.6],[246,65.6],[251,64.2],[256,70.8],[261,77.6],[266,57],[271,54.7],[277,73.6],[282,61.6],[287,71],[292,56],[297,89]];
+const H5=[[0,45.7],[18,57.6],[26,7.8],[31,34],[36,27.2],[41,10.6],[46,41],[51,56],[56,48.4],[61,16.5],null,[75,16.8],[80,27],[85,6.6],[90,11.8],[95,3.4],[100,4],[105,5],[110,0],[115,0],[120,0],null,[134,0],[139,0],[144,0],[149,0],[154,0],[159,6.6],[164,3.8],[169,3.2],[174,0],[180,0],null,[192,0],[197,5.6],[202,20],[207,4.6],[212,12],[217,12.6],[222,5.8],[227,25.6],[232,35.8],[237,6.4]];
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+document.getElementById('tb').innerHTML=R.map(r=>`<tr class="${r.s[0]==='O'?'o':'h'}"><td>${r.l.toLocaleString()} (${(r.l*10).toLocaleString()} req)</td><td>${esc(r.s)}</td><td>${r.p.toFixed(1)}</td><td>${esc(r.e)}</td><td>${r.h.toFixed(1)}%</td><td>${r.t.toLocaleString()}</td><td>${r.g}%</td><td>${r.pr}</td><td>${esc(r.j)}</td></tr>`).join('');
+
+function axes(W,H,m,ymax,yt,fmt){let s='';for(const v of yt){const y=m.t+(H-m.t-m.b)*(1-v/ymax);s+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y}" y2="${y}" stroke="var(--rule)"/><text x="${m.l-8}" y="${y+4}" text-anchor="end" class="m">${fmt(v)}</text>`}return s}
+function loadChart(svg,key,ymax,yt,fmt,opts={}){
+  const W=svg.clientWidth,H=svg.clientHeight,nar=W<520,m={l:nar?40:52,r:nar?20:120,t:20,b:44};
+  const L=[125,500,2000],x=i=>m.l+(W-m.l-m.r)*(i/(L.length-1)),y=v=>m.t+(H-m.t-m.b)*(1-v/ymax);
+  let s=axes(W,H,m,ymax,yt,fmt);
+  L.forEach((l,i)=>{s+=`<text x="${x(i)}" y="${H-m.b+20}" text-anchor="middle" class="m">${l.toLocaleString()}${nar?'':' images'}</text>`});
+  s+=`<text x="${(m.l+W-m.r)/2}" y="${H-6}" text-anchor="middle" class="m">${nar?'images in flight':'offered load, images in flight (×10 requests), log scale'}</text>`;
+  if(opts.ceil)s+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(opts.ceil)}" y2="${y(opts.ceil)}" stroke="var(--mute)" stroke-dasharray="4 4"/>`;
+  for(const [sys,col] of [['Orchestrator','var(--blue)'],['HTTP clients','var(--red)']]){
+    const pts=L.map((l,i)=>[x(i),y(R.find(r=>r.l===l&&r.s===sys)[key])]);
+    s+=`<polyline points="${pts.map(p=>p.join(',')).join(' ')}" fill="none" stroke="${col}" stroke-width="${nar?4:6}" stroke-linejoin="round" stroke-linecap="round"/>`;
+    pts.forEach((p,i)=>{const v=R.find(r=>r.l===L[i]&&r.s===sys)[key];
+      s+=`<circle cx="${p[0]}" cy="${p[1]}" r="${nar?6:8}" fill="var(--bg)" stroke="${col}" stroke-width="3"/>`;
+      const up=sys==='Orchestrator';s+=`<text x="${p[0]}" y="${p[1]+(up?-14:22)}" text-anchor="middle" font-weight="800" style="fill:${col}">${fmt(v)}</text>`;
+      if(opts.err&&!up&&!nar)s+=`<text x="${p[0]}" y="${p[1]+40}" text-anchor="middle" class="m">${ERR[L[i]]}</text>`});
+    if(!nar){const p=pts[pts.length-1];s+=`<text x="${p[0]+16}" y="${p[1]+5}" style="fill:${col}" font-weight="600">${sys==='Orchestrator'?'Orchestrator':'HTTP'}</text>`}
+  }
+  svg.innerHTML=s}
+function timeChart(svg){
+  const W=svg.clientWidth,H=svg.clientHeight,nar=W<520,m={l:nar?36:48,r:16,t:16,b:40},ymax=120,xmax=300;
+  const x=t=>m.l+(W-m.l-m.r)*Math.min(t,xmax)/xmax,y=v=>m.t+(H-m.t-m.b)*(1-Math.min(v,ymax)/ymax);
+  let s=axes(W,H,m,ymax,[0,30,60,90,120],v=>v);
+  for(let t=0;t<=xmax;t+=nar?100:50)s+=`<text x="${x(t)}" y="${H-m.b+18}" text-anchor="middle" class="m">${t}s</text>`;
+  const line=(d,col)=>{let segs=[[]];for(const p of d){if(!p){segs.push([]);continue}segs[segs.length-1].push(`${x(p[0])},${y(p[1])}`)}return segs.filter(g=>g.length>1).map(g=>`<polyline points="${g.join(' ')}" fill="none" stroke="${col}" stroke-width="3" stroke-linejoin="round"/>`).join('')};
+  s+=line(H5,'var(--red)')+line(O5,'var(--blue)');
+  s+=`<text x="${x(xmax)}" y="${y(112)}" text-anchor="end" class="m">${nar?'clipped at 120':'one window reached 266 (start-up burst), clipped at 120'}</text>`;
+  s+=`<text x="${(m.l+W-m.r)/2}" y="${H-4}" text-anchor="middle" class="m">seconds into the level · answered pairs/s per 5 s window</text>`;
+  svg.innerHTML=s}
+function limChart(svg){
+  const W=svg.clientWidth,H=svg.clientHeight,nar=W<520,m={l:nar?36:48,r:16,t:20,b:62},ymax=70;
+  const n=LIM.length,bw=(W-m.l-m.r)/n,y=v=>m.t+(H-m.t-m.b)*(1-v/ymax);
+  let s=axes(W,H,m,ymax,[0,20,40,60],v=>v);
+  LIM.forEach((d,i)=>{const cx=m.l+bw*i+bw/2,w=Math.min(bw*.55,90);
+    s+=`<rect x="${cx-w/2}" y="${y(d.p)}" width="${w}" height="${y(0)-y(d.p)}" fill="var(--blue)" opacity="${d.pr?0.55:1}"/>`;
+    s+=`<text x="${cx}" y="${y(d.p)-8}" text-anchor="middle" font-weight="800">${d.p.toFixed(1)}</text>`;
+    s+=`<text x="${cx}" y="${H-m.b+18}" text-anchor="middle">${d.f}% budget</text>`;
+    s+=`<text x="${cx}" y="${H-m.b+36}" text-anchor="middle" class="m">KV ${d.kv}%${nar?'':' · '+d.im+' img'}</text>`;
+    if(d.pr)s+=`<text x="${cx}" y="${H-m.b+54}" text-anchor="middle" style="fill:var(--red)">${d.pr} preempt</text>`});
+  svg.innerHTML=s}
+const charts=[['c1',s=>loadChart(s,'p',80,[0,20,40,60,80],v=>Math.round(v),{err:1})],['c2',s=>loadChart(s,'h',100,[0,25,50,75,100],v=>Math.round(v)+'%',{ceil:85})],['c3',s=>loadChart(s,'t',2000,[0,500,1000,1500,2000],v=>v.toLocaleString())],['c4',timeChart],['c5',limChart]];
+const ro=new ResizeObserver(es=>{for(const e of es){const c=charts.find(c=>c[0]===e.target.id);if(c)c[1](e.target)}});
+for(const [id] of charts){const el=document.getElementById(id);if(el)ro.observe(el)}
+}
+</script>
+</body>
+</html>

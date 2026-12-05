@@ -269,7 +269,7 @@ def wait_server_idle(url, timeout=300):
 
 async def run_online(a, method, rows, pre, tracker, model, pairs=None):
     """Saturation: submit as fast as --concurrency request slots free up."""
-    client = make_client(900)
+    client = make_client(a.timeout)
     sem = asyncio.Semaphore(a.concurrency)
     if method == "M2b" and a.concurrency < N_Q:
         raise SystemExit(f"M2b needs at least {N_Q} request slots per client worker (has {a.concurrency})")
@@ -729,6 +729,7 @@ def add_args(ap, sweep=False):
     ap.add_argument("--workers", type=int, default=25,
                     help="online methods: client processes sending requests; --concurrency is split across them")
     ap.add_argument("--progress", type=float, default=60, help="progress line every N s")
+    ap.add_argument("--timeout", type=float, default=900, help="online: seconds before a request fails")
     ap.add_argument("--tag", default="")
 
 
@@ -737,10 +738,11 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["run", "full"])
     add_args(ap)
     ap.add_argument("--images", type=int, default=None, help="run: images (default 5000); full: limit (default all)")
+    ap.add_argument("--offset", type=int, default=0, help="run: skip this many manifest images")
     a = ap.parse_args()
     a.overrides = C.parse_overrides(a.set)
     if a.cmd == "full":
         full(a)
     else:
         w = M4Worker(C.model_path(a.variant), a.overrides) if a.method == "M4" else None
-        run_once(a, a.method, FramePool(read_manifest()).take(a.images or 5000), w)
+        run_once(a, a.method, FramePool(read_manifest()[a.offset:]).take(a.images or 5000), w)

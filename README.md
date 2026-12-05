@@ -30,4 +30,24 @@ python sweep.py && python summarize.py       # compare M1-M4
 
 Placeholders to replace in `config.py`: the 5 prompts.
 
-Status: scripts are tested against a mock server; not yet run on the GPU.
+## Push vs pull under load
+```bash
+LEVELS="125 500 2000" IMAGES=2000 ./ramp.sh  # HTTP clients (push) vs orchestrator (pull), load x4 per level
+./limits.sh                                  # orchestrator capacity search over its KV-cache budget
+./e2e.sh                                     # simple two-run comparison
+```
+Each run writes `results/<tag>/`: commit, code patch, settings, versions, per-second GPU and 5-second
+vLLM samples. Write-ups with the measured results: `blog/push-vs-pull-serving.md` and
+`blog/gpu-image-decoding.md` (charts: `blog/make_charts.py`, `blog/make_decode_charts.py`).
+
+## Docker (reproducible runs)
+```bash
+docker/build.sh                              # image = code at the current commit + exact package lock
+docker/run.sh ./ramp.sh                      # data/, results/ and the HF cache are mounted from the host
+LEVELS="125 500" docker/run.sh ./ramp.sh     # script settings pass through as env vars
+docker/run.sh dali/bin/python blog/decode/dali_bench.py
+```
+Needs the NVIDIA driver (>= 580, CUDA 13.0) and the NVIDIA Container Toolkit on the host.
+`docker/requirements.lock` is the `uv pip freeze` of the tested environment (vLLM 0.34.0, torch 2.14.0).
+
+Status: run on one RTX 6000 Ada (48 GB) with vLLM 0.34.0; results in the blog posts above.
