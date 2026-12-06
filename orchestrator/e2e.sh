@@ -7,10 +7,10 @@
 # Both get the same engine settings (SETS) and save their answers. While each runs, gpu-<run>.csv
 # samples GPU utilisation/power every second and vllm-<run>.txt samples vLLM's running/waiting
 # requests, KV cache use and preemptions every 5 s, to check the hardware is kept full.
-#   ./e2e.sh                                    # 5000 images, 25 clients x 200 requests
-#   IMAGES=1000 CLIENTS=10 PER_CLIENT=100 SETS="max_num_seqs=512" ./e2e.sh
+#   orchestrator/e2e.sh                                    # 5000 images, 25 clients x 200 requests
+#   IMAGES=1000 CLIENTS=10 PER_CLIENT=100 SETS="max_num_seqs=512" orchestrator/e2e.sh
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 TAG=${TAG:-e2e}; IMAGES=${IMAGES:-5000}; CLIENTS=${CLIENTS:-25}; PER_CLIENT=${PER_CLIENT:-200}
 SETS=${SETS:-max_num_seqs=1024}
 CONC=$((CLIENTS * PER_CLIENT))

@@ -1,4 +1,4 @@
-"""Cover image for blog/inference-approaches.md (1200x630).  uv run --with matplotlib python blog/make_cover.py"""
+"""Cover image for orchestrator/docs/inference-approaches.md (1200x630).  uv run --with matplotlib python orchestrator/docs/make_cover.py"""
 import os
 import matplotlib
 matplotlib.use("Agg")

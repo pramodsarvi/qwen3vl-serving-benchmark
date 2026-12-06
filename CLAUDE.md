@@ -23,9 +23,9 @@ python summarize.py                                                # results/com
 python profile_run.py                                              # optional: GPU time by category
 .venv-quant/bin/python quantize_int8.py ; python eval_quality.py fire|combined   # INT8 (own venv); quality checks
 METHOD=<winner> ./tune_grid.sh                                     # Phase 6 settings grid
-LEVELS="125 500 2000" IMAGES=2000 ./ramp.sh                        # push (HTTP M2) vs pull (orchestrator service) as load x4
-./limits.sh                                                        # orchestrator capacity search over --budget-frac
-docker/build.sh ; docker/run.sh ./ramp.sh                          # same runs in the pinned container (docker/requirements.lock)
+LEVELS="125 500 2000" IMAGES=2000 orchestrator/ramp.sh                        # push (HTTP M2) vs pull (orchestrator service) as load x4
+orchestrator/limits.sh                                                        # orchestrator capacity search over --budget-frac
+docker/build.sh ; docker/run.sh orchestrator/ramp.sh                          # same runs in the pinned container (docker/requirements.lock)
 ```
 
 ## Architecture

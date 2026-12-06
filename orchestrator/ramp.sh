@@ -8,10 +8,10 @@
 #      a request with no response for TIMEOUT s fails.
 # Per level: gpu-*.csv (GPU util/power each second), vllm-*.txt (running/waiting/KV/preemptions and
 # finished requests every 5 s -> steadiness), the bench/loadtest log; summary in steps.txt.
-#   ./ramp.sh
-#   LEVELS="125 500 2000" IMAGES=1000 TIMEOUT=30 ./ramp.sh
+#   orchestrator/ramp.sh
+#   LEVELS="125 500 2000" IMAGES=1000 TIMEOUT=30 orchestrator/ramp.sh
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 TAG=${TAG:-ramp}; IMAGES=${IMAGES:-2500}; CLIENTS=${CLIENTS:-25}; LEVELS=${LEVELS:-"125 250 500 1000 2000"}
 TIMEOUT=${TIMEOUT:-60}; BUDGET_FRAC=${BUDGET_FRAC:-0.4}
 SETS=${SETS:-"max_num_seqs=2048 max_num_batched_tokens=32768"}

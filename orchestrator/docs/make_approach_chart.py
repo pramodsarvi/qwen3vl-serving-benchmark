@@ -1,7 +1,7 @@
-"""Chart for blog/inference-approaches.md: prompt tokens computed per image, 10 questions each.
+"""Chart for orchestrator/docs/inference-approaches.md: prompt tokens computed per image, 10 questions each.
 No-reuse and perfect-reuse come from the token arithmetic in the post (~690 tokens per prompt,
 ~1,050-1,100 with perfect reuse); push/pull at 500 images in flight are measured (push-vs-pull-serving.md).
-  uv run --with matplotlib python blog/make_approach_chart.py"""
+  uv run --with matplotlib python orchestrator/docs/make_approach_chart.py"""
 import os
 import matplotlib
 matplotlib.use("Agg")

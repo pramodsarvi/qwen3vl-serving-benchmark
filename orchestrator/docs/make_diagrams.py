@@ -1,4 +1,4 @@
-"""Architecture diagrams for blog/inference-approaches.md.  uv run --with matplotlib python blog/make_diagrams.py"""
+"""Architecture diagrams for orchestrator/docs/inference-approaches.md.  uv run --with matplotlib python orchestrator/docs/make_diagrams.py"""
 import os
 import matplotlib
 matplotlib.use("Agg")

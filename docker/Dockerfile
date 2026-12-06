@@ -1,7 +1,7 @@
 # Benchmark image: the repo's code at one commit + the exact tested Python environment.
 # Model weights, data and results stay outside the image (mounted by docker/run.sh).
 #   docker/build.sh            # tags qwen3vl-bench:<commit> and :latest
-#   docker/run.sh ./ramp.sh    # see docker/run.sh for mounts and env vars
+#   docker/run.sh orchestrator/ramp.sh    # see docker/run.sh for mounts and env vars
 # Needs on the host: NVIDIA driver >= 580 (CUDA 13.0) and the NVIDIA Container Toolkit.
 FROM ubuntu:22.04
 

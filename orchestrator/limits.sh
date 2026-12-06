@@ -5,10 +5,10 @@
 # starves the GPU, too much evicts images before their questions run. Each point uses its own IMAGES
 # manifest images. Prints pairs/s, steadiness (pairs/s per 5 s window) and GPU/vLLM use per point;
 # the best point is the limit for these engine settings.
-#   ./limits.sh
-#   FRACS="0.3 0.5" BATCH="16384 65536" IMAGES=1000 ./limits.sh
+#   orchestrator/limits.sh
+#   FRACS="0.3 0.5" BATCH="16384 65536" IMAGES=1000 orchestrator/limits.sh
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 TAG=${TAG:-limits}; IMAGES=${IMAGES:-1000}; FRACS=${FRACS:-"0.2 0.3 0.4 0.6 0.8"}
 BATCH=${BATCH:-32768}; SEQS=${SEQS:-2048}; OFFSET0=${OFFSET0:-20000}
 LOG=results/$TAG; mkdir -p "$LOG"

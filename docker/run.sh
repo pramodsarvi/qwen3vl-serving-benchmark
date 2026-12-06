@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run a benchmark command in the container, with the host's data, results and model cache mounted.
-#   docker/run.sh ./ramp.sh                                   # push vs pull load ramp
-#   LEVELS="125 500" IMAGES=1000 docker/run.sh ./ramp.sh      # settings pass through as env vars
-#   docker/run.sh ./limits.sh                                 # orchestrator capacity search
-#   docker/run.sh ./e2e.sh
+#   docker/run.sh orchestrator/ramp.sh                                   # push vs pull load ramp
+#   LEVELS="125 500" IMAGES=1000 docker/run.sh orchestrator/ramp.sh      # settings pass through as env vars
+#   docker/run.sh orchestrator/limits.sh                                 # orchestrator capacity search
+#   docker/run.sh orchestrator/e2e.sh
 #   docker/run.sh python prepare_data.py --source ...         # build data/ inside the container
 #   docker/run.sh dali/bin/python blog/decode/dali_bench.py   # DALI decode benchmark
 #   docker/run.sh                                             # interactive shell

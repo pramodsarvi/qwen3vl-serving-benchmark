@@ -266,9 +266,9 @@ Everything is scripted, with settings as environment variables. Each run writes 
 
 ```bash
 ./setup.sh                                   # venv, vLLM 0.34.0, model weights
-LEVELS="125 500 2000" IMAGES=2000 ./ramp.sh  # push vs pull as load multiplies by 4
-./limits.sh                                  # orchestrator capacity search over the KV budget
-.venv/bin/python blog/make_charts.py         # the charts in this post, from the run records
+LEVELS="125 500 2000" IMAGES=2000 orchestrator/ramp.sh  # push vs pull as load multiplies by 4
+orchestrator/limits.sh                                  # orchestrator capacity search over the KV budget
+.venv/bin/python orchestrator/docs/make_charts.py         # the charts in this post, from the run records
 
 # decode and preprocessing measurements
 .venv/bin/python blog/decode/cpu_decode.py   # PIL decode / resize, 1 and 16 processes

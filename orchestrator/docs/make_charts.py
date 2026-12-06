@@ -1,15 +1,15 @@
-"""Charts for blog/push-vs-pull-serving.md, from the run records (results/results.jsonl and the
+"""Charts for orchestrator/docs/push-vs-pull-serving.md, from the run records (results/results.jsonl and the
 5-second vLLM samples in results/ramp/ and results/limits/). Decode numbers are the outputs of the
 scripts in blog/decode/ (see the post's "Reproduce" section).
-  .venv/bin/python blog/make_charts.py
+  .venv/bin/python orchestrator/docs/make_charts.py
 """
 import json, os
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "blog", "img")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+OUT = os.path.join(ROOT, "orchestrator", "docs", "img")
 BLUE, RED, GREY, AMBER = "#0a5cff", "#e6261f", "#8a909c", "#ffb400"
 plt.rcParams.update({"font.size": 13, "axes.spines.top": False, "axes.spines.right": False,
                      "axes.grid": True, "grid.color": "#e6e8ec", "axes.axisbelow": True, "figure.dpi": 150})

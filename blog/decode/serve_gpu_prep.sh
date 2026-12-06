@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End to end: does moving vLLM's image preprocessing to the GPU change serving throughput?
-# Runs the orchestrator (in-process vLLM, timed mode) twice on the same 1,000 images (the limits.sh
+# Runs the orchestrator (in-process vLLM, timed mode) twice on the same 1,000 images (the orchestrator/limits.sh
 # 40% point's slice): CPU preprocessing (default) vs mm_processor_kwargs device=cuda. Reports pairs/s
 # and the CPU seconds the whole run used (worker + engine processes).
 # Note: vLLM 0.34 refuses device=cuda when the instance also runs the language model (start-up error,
