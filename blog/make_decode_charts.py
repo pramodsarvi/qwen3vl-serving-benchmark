@@ -60,3 +60,27 @@ for k, m in enumerate(mem): a2.text(k, m / 1024 + 0.1, f"{m / 1024:.1f} GB", ha=
 a2.set_ylim(0, 6); a2.set_xlabel("batch size"); a2.set_ylabel("extra GPU memory (GB)")
 a2.set_title("GPU memory taken from vLLM", loc="left", fontweight="bold")
 save(fig, "dali-batch.png")
+
+# 4. Per-image preparation time by processor path (blog table, section 3; ms per image)
+paths = [("PIL backend, decode included, 1 thread", 90, RED), ("PIL backend, already decoded", 70.5, RED),
+         ("torchvision, 64 default threads", 53, GREY), ("torchvision, 1 thread, decode included", 14.5, BLUE),
+         ("torchvision, tensor already on GPU", 0.3, GREEN)]
+fig, ax = plt.subplots(figsize=(10, 4.4))
+ax.barh([n for n, _, _ in paths][::-1], [v for _, v, _ in paths][::-1], color=[c for _, _, c in paths][::-1])
+for i, (_, v, _) in enumerate(paths[::-1]):
+    ax.text(v + 1.5, i, f"{v:g} ms", va="center", fontsize=11)
+ax.set_xlim(0, 105); ax.set_xlabel("time per image, ms (lower is better)")
+ax.set_title("Image processor cost per image: backend is worth 6×", loc="left", fontweight="bold")
+save(fig, "processor-cost.png")
+
+# 5. CPU cores needed as image rate grows: ideal scaling from measured 1-process rates (11 and 69 images/s)
+import numpy as np
+r = np.linspace(0, 60, 61)
+fig, ax = plt.subplots(figsize=(9, 4.6))
+ax.plot(r, r / 11, color=RED, lw=3, label="PIL backend (default)")
+ax.plot(r, r / 69, color=BLUE, lw=3, label="torchvision backend")
+ax.axvline(6, color=GREY, ls="--"); ax.text(6.6, 4.9, "this benchmark:\n~6 images/s", color=GREY, fontsize=11, va="top")
+ax.set_xlabel("images prepared per second"); ax.set_ylabel("CPU cores needed")
+ax.set_xlim(0, 60); ax.set_ylim(0, 6); ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(0.2, 0.75))
+ax.set_title("Cores needed for preparation (extrapolated, ideal scaling)", loc="left", fontweight="bold")
+save(fig, "cores-needed.png")

@@ -77,6 +77,8 @@ After decoding, the model's image processor (for Qwen3-VL, Hugging Face's `Qwen2
 | **torchvision backend, decode included, 1 thread** | CPU | **~14.5 ms** |
 | torchvision backend, tensor already on GPU | GPU | 0.3 ms |
 
+![Image processor time per image](img/processor-cost.png)
+
 Three surprises:
 
 1. **The processor costs 6–15× more than decoding.** A 5.7 ms decode is followed by 50–90 ms of preprocessing with the default settings.
@@ -117,6 +119,10 @@ Compare the image rate the GPU can serve with what the CPU can prepare.
 **Our workload: 10 questions per image.** The GPU serves about 6 images/s, so it spends about 167 ms of compute per image. CPU preparation is 14.5 ms with the torchvision backend or about 90 ms with the default PIL backend. Either way it runs in parallel, needing **0.1–0.5 of a core**. GPU decoding would not have changed a single number in our benchmark.
 
 **Where it starts to matter.** The GPU's cost per image falls when there are fewer questions per image, a smaller model or a faster GPU. If images per second rise tenfold, to around 60/s, the default PIL processor needs about **5–6 cores** of preparation. If that work happens in one serving process, it can cap throughput on its own. The torchvision backend needs about one core. This scenario is an extrapolation, not something we measured, because fewer questions per image also changes cache reuse.
+
+![CPU cores needed vs image rate](img/cores-needed.png)
+
+The lines assume perfect scaling from the measured one-process rates (11 images/s for PIL, 69 for torchvision), so they are a lower bound, not a measurement.
 
 Other cases where GPU decoding pays:
 
